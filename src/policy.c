@@ -276,8 +276,11 @@ static bool hasExtension(const char* name, const char* extension) {
 }
 
 bool policyCanViewText(const char* path) {
-    return path != NULL && policyCanDownload(path) &&
-           hasExtension(policyBaseName(path), ".txt");
+    if (!policyCanDownload(path)) {
+        return false;
+    }
+    const char* name = policyBaseName(path);
+    return hasExtension(name, ".txt") || hasExtension(name, ".log");
 }
 
 bool policyCanLaunchNso(const char* path) {

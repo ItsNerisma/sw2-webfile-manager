@@ -282,7 +282,10 @@ def run(root, port):
     check(entries["notes.txt"]["canView"] is True, "txt view flag")
     check(entries["notes.txt"]["canLaunch"] is False, "txt launch flag")
 
-    # Text preview streams readable .txt files and caps large ones.
+    check(entries["server.Log"]["canView"] is True, "log view flag")
+    status, _, data = request(port, "GET", "/api/text?path=" + quote("/nso/server.Log"))
+    check(status == 200 and data == b"[INFO] Ready\n", "log preview")
+
     notes = b"line one\nline two\n"
     status, headers, data = request(
         port, "GET", "/api/text?path=" + quote("/nso/notes.txt")
@@ -698,6 +701,7 @@ def main():
         (root / "nso" / "hello.nso").write_bytes(b"hello-nso")
         (root / "nso" / "notes.txt").write_bytes(b"line one\nline two\n")
         (root / "nso" / "big.txt").write_bytes(b"0123456789abcdef" * 20000)
+        (root / "nso" / "server.Log").write_bytes(b"[INFO] Ready\n")
         good_nso = build_nso(0x200)
         (root / "nso" / "good.nso").write_bytes(good_nso)
         (root / "nso" / "trailing.nso").write_bytes(good_nso + b"trailing")

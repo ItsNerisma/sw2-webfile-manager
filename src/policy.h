@@ -54,7 +54,7 @@ bool policyCanWrite(const char* path);
 // browse-only until its container format has been reviewed.
 bool policyCanDownload(const char* path);
 
-// True when the path is a readable .txt file.
+// True when the path is a readable .txt or .log file.
 bool policyCanViewText(const char* path);
 
 // True when the path is a readable .nso file the loader can receive.

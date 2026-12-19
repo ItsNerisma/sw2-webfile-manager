@@ -13,7 +13,7 @@ Implemented as an SD-card-only MVP for development and debugging:
 - file upload in 64 KiB chunks with 64 MiB kept free, staged before replacement
   and an interrupted upload leaves the previous file intact
 - new folder, rename, move and delete. Select multiple writable files or folders with the checkboxes, or hold Shift to select a range. Deleting a folder removes its contents after confirmation.
-- `.txt` files open in a browser preview limited to the first 256 KiB; the rest stays available through Download.
+- `.txt` and `.log` files open in a browser preview limited to the first 256 KiB; the rest stays available through Download.
 - clicking a readable `.nso` file opens a launch confirmation, then streams the image to CivSwitchNativeLoader on the console's loopback port 6767.
 - `/api/health` for startup diagnostics when stdout is not visible
 - child SM handshake expected by CivSwitchNativeLoader; the loader answers `pid=...` and the result is reported as `smProxy`/`smStage`/`smResult`
@@ -23,11 +23,11 @@ internal `USER` volume, the virtual game-saves volume, and the dedicated Album
 view. Only one upload or download runs at a time; browsing and small API
 requests remain responsive during a transfer.
 
-Host tests cover path policy, HTTP parsing and the full request flow. **No
-console run has been performed yet**: startup under CivSwitchNativeLoader,
-`bsd:s` socket access, SD permissions and the 2 MiB heap budget still need to
-be checked on hardware. A successful build does not prove launch or visible
-output.
+Host tests cover path policy, HTTP parsing and the full request flow. On
+console, the manager has been verified through CivSwitchNativeLoader: the SM
+handshake succeeds, HTTP serves on 7777, and SD listing, download and
+overwrite upload work. A successful build alone does not prove launch or
+visible output.
 
 ## Safety rules enforced by the server
 
@@ -73,7 +73,7 @@ make clean      # removes build/
 | `GET /api/volumes` | SD card state and free/total capacity |
 | `GET /api/list?path=/dir` | Directory listing with per-entry capabilities |
 | `GET /api/download?path=/file` | Download one file |
-| `GET /api/text?path=/file.txt` | Preview a readable `.txt` file inline (first 256 KiB) |
+| `GET /api/text?path=/file.txt` | Preview a readable `.txt` or `.log` file inline (first 256 KiB) |
 | `POST /api/upload?path=/file&overwrite=0\|1` | Upload raw body (`Content-Length` required) |
 | `POST /api/folder?path=/dir` | Create one folder |
 | `POST /api/rename?path=/old&name=new` | Rename within the same folder |
@@ -105,6 +105,44 @@ Launching an NSO sends its raw image to CivSwitchNativeLoader over loopback
 replaces `sd:/main` and starts the NSO under the donor NPDM, so the image must
 answer the loader's child SM handshake. A loader busy or failure reply is
 reported in the launch dialog.
+
+### Updating a running manager
+
+The autostart entry `/nso/sw2-webfile-manager.nso` is the copy to keep current;
+the loader writes the launched image to `/main`. Since the manager cannot write
+`/main`, an update uploads the SD copy through the running manager and uses
+the loader's TCP control port (6767) to restart it.
+
+1. Build and test the new image with `make test && make`, then note the size
+   and `sha256sum build/homebrew.nso`.
+2. Upload it through the running manager, replacing the autostart copy:
+
+   ```
+   curl --fail-with-body -X POST \
+       -H 'Content-Type: application/octet-stream' \
+       --data-binary @build/homebrew.nso \
+       'http://<console-ip>:7777/api/upload?path=/nso/sw2-webfile-manager.nso&overwrite=1'
+   ```
+
+   Download `/nso/sw2-webfile-manager.nso` back and compare its SHA-256 with
+   the local build before killing anything.
+3. Find the old manager PID. In a CivSwitchNativeLoader checkout,
+   `npm run children -- <console-ip>` lists every live loader child, not only
+   the manager; the loader trace names the autostart child
+   (`INFO autostart launched path=/nso/sw2-webfile-manager.nso pid=<N>`).
+   Confirm the PID is still listed before killing it.
+4. Kill that PID through the loader: `npm run kill -- <pid> <console-ip>`.
+   Confirm `http://<console-ip>:7777/api/health` no longer answers.
+5. Launch the same image through the loader:
+   `npm run send-nso -- build/homebrew.nso <console-ip>`. The loader prints
+   `NSO accepted, child pid=<new>` and writes `/main`. Wait for
+   `http://<console-ip>:7777/api/health` to answer, then check that `port` is
+   `7777` and `smProxy` is `true`, and that downloading `/main` matches the
+   local SHA-256.
+
+Upload before killing: the old manager is the HTTP path to the SD copy. Kill
+before launching: while the old manager holds 7777, the new instance falls back
+to 7778.
 
 ## License
 

@@ -124,6 +124,10 @@ static void testPolicy(void) {
 
     CHECK(policyCanViewText("/nso/notes.txt"));
     CHECK(policyCanViewText("/NOTES.TXT"));
+    CHECK(policyCanViewText("/logs/server.log"));
+    CHECK(policyCanViewText("/SERVER.LOG"));
+    CHECK(!policyCanViewText("/logs/server.log.1"));
+    CHECK(!policyCanViewText("/Nintendo/Album/server.log"));
     CHECK(!policyCanViewText("/nso/notes.md"));
     CHECK(!policyCanViewText("/nso/txt"));
     CHECK(!policyCanViewText("/Nintendo/Album/notes.txt"));

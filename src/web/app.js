@@ -88,27 +88,21 @@
         return index <= 0 ? "/" : path.slice(0, index);
     }
 
-    async function fetchJson(url, options) {
+    async function fetchChecked(url, options) {
         const response = await fetch(url, options);
+        if (response.ok) return response;
+
+        const payload = await response.json().catch(() => null);
+        const error = new Error(payload?.error?.message || `Request failed (${response.status})`);
+        error.status = response.status;
+        error.code = payload?.error?.code || "";
+        throw error;
+    }
+
+    async function fetchJson(url, options) {
+        const response = await fetchChecked(url, options);
         const text = await response.text();
-        let payload = null;
-        if (text) {
-            try {
-                payload = JSON.parse(text);
-            } catch (_) {
-                payload = null;
-            }
-        }
-        if (!response.ok) {
-            const message = payload && payload.error && payload.error.message
-                ? payload.error.message
-                : "Request failed (" + response.status + ")";
-            const error = new Error(message);
-            error.status = response.status;
-            error.code = payload && payload.error ? payload.error.code : "";
-            throw error;
-        }
-        return payload;
+        return text ? JSON.parse(text) : null;
     }
 
     const shortDate = new Intl.DateTimeFormat("en-GB", {
@@ -193,37 +187,30 @@
         const download = document.getElementById("viewer-download");
         meta.textContent = "Loading…";
         meta.classList.remove("error");
+        content.hidden = true;
         content.textContent = "";
         download.href = "/api/download?path=" + encodePath(path);
+        download.download = entry.name;
         download.title = "Download " + entry.name;
         els.viewer.showModal();
         try {
-            const response = await fetch("/api/text?path=" + encodePath(path));
+            const response = await fetchChecked("/api/text?path=" + encodePath(path));
             const text = await response.text();
             if (request !== viewerRequest || !els.viewer.open) return;
-            if (!response.ok) {
-                let message = "Cannot read the file (" + response.status + ").";
-                try {
-                    const payload = JSON.parse(text);
-                    if (payload && payload.error && payload.error.message) {
-                        message = payload.error.message;
-                    }
-                } catch (_) {
-                    // Keep the status-based message when the body is not JSON.
-                }
-                throw new Error(message);
+            if (!text) {
+                meta.textContent = "This file is empty.";
+                return;
             }
-            const details = [state.volumeId + ":" + path];
-            const sizeHeader = response.headers.get("X-File-Size");
-            const fullSize = sizeHeader === null ? NaN : Number(sizeHeader);
-            if (Number.isFinite(fullSize) && fullSize >= 0) {
-                details.push(formatBytes(fullSize));
-            }
+            const size = Number(response.headers.get("X-File-Size") ?? entry.size);
+            meta.textContent = formatBytes(size);
             if (response.headers.get("X-Preview-Truncated") === "true") {
-                details.push("Only the beginning is shown; download the file to read the rest.");
+                const shown = Number(response.headers.get("Content-Length"));
+                const limit = shown > 0 ? `First ${formatBytes(shown)} shown` : "Partial preview";
+                meta.textContent += ` · ${limit}. Download to read the full file.`;
             }
-            meta.textContent = details.join(" · ");
-            content.textContent = text || "This file is empty.";
+            content.textContent = text;
+            content.hidden = false;
+            content.scrollTop = 0;
         } catch (error) {
             if (request !== viewerRequest || !els.viewer.open) return;
             meta.textContent = error.message;
@@ -231,54 +218,44 @@
         }
     }
 
-    let launchSequence = 0;
     function confirmLaunch(entry) {
         if (!entry.canLaunch) return;
         const path = joinPath(state.path, entry.name);
-        const sequence = ++launchSequence;
         els.details.close();
         document.getElementById("launch-title").replaceChildren(
             icon("nso"), element("span", "", entry.name)
         );
-        document.getElementById("launch-detail").textContent =
-            "This sends " + entry.name + " to CivSwitchNativeLoader on the console's port 6767. " +
-            "The loader replaces sd:/main and starts the NSO under the donor title's NPDM.";
+        const detail = document.getElementById("launch-detail");
         const result = document.getElementById("launch-result");
         const progress = document.getElementById("launch-progress");
         const confirm = document.getElementById("launch-confirm");
         const cancel = document.getElementById("launch-cancel");
+        detail.hidden = false;
         result.textContent = "";
         result.classList.remove("error", "success");
-        progress.hidden = true;
         confirm.hidden = false;
-        confirm.disabled = false;
-        cancel.disabled = false;
         cancel.textContent = "Cancel";
         confirm.onclick = async () => {
-            confirm.disabled = true;
+            // Once sent, the launch can't be cancelled from the browser.
+            els.launch.oncancel = event => event.preventDefault();
+            confirm.hidden = true;
             cancel.disabled = true;
+            detail.hidden = true;
             progress.hidden = false;
-            result.classList.remove("error", "success");
-            result.textContent = "Sending " + entry.name + " to the loader…";
+            result.textContent = "Launching…";
             try {
-                const payload = await fetchJson(
-                    "/api/launch?path=" + encodePath(path), { method: "POST" }
-                );
-                if (sequence !== launchSequence || !els.launch.open) return;
-                result.textContent = "Launched " + entry.name + " (pid " + payload.pid + ").";
+                await fetchJson("/api/launch?path=" + encodePath(path), { method: "POST" });
+                result.textContent = "Launched on your console.";
                 result.classList.add("success");
-                setStatus("Launched " + entry.name + " (pid " + payload.pid + ").");
             } catch (error) {
-                if (sequence !== launchSequence || !els.launch.open) return;
                 result.textContent = "Launch failed: " + error.message;
                 result.classList.add("error");
             } finally {
-                if (sequence === launchSequence && els.launch.open) {
-                    progress.hidden = true;
-                    confirm.hidden = true;
-                    cancel.disabled = false;
-                    cancel.textContent = "Close";
-                }
+                els.launch.oncancel = null;
+                progress.hidden = true;
+                cancel.disabled = false;
+                cancel.textContent = "Close";
+                cancel.focus();
             }
         };
         cancel.onclick = () => els.launch.close();
@@ -862,12 +839,6 @@
     document.getElementById("move-cancel").onclick = () => els.picker.close();
     document.getElementById("cancel").onclick = () => els.edit.close("cancel");
     document.getElementById("viewer-close").onclick = () => els.viewer.close();
-    els.viewer.addEventListener("close", () => {
-        viewerRequest += 1;
-    });
-    els.launch.addEventListener("close", () => {
-        launchSequence += 1;
-    });
     els.uploadButton.onclick = () => els.uploadInput.click();
     els.up.addEventListener("click", function () {
         navigate(parentPath(state.path));

@@ -875,7 +875,7 @@ static void handleText(Connection* connection) {
     }
     if (!policyCanViewText(path)) {
         sendError(connection, 403, "read_forbidden",
-                  "Only readable .txt files can be viewed.");
+                  "Only readable .txt and .log files can be viewed.");
         return;
     }
     PlatStat stat;
