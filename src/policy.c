@@ -260,6 +260,31 @@ bool policyCanDownload(const char* path) {
     return true;
 }
 
+static bool hasExtension(const char* name, const char* extension) {
+    const size_t nameLength = strlen(name);
+    const size_t extensionLength = strlen(extension);
+    if (nameLength < extensionLength) {
+        return false;
+    }
+    const char* tail = name + nameLength - extensionLength;
+    for (size_t i = 0; i < extensionLength; i++) {
+        if (asciiLower(tail[i]) != asciiLower(extension[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool policyCanViewText(const char* path) {
+    return path != NULL && policyCanDownload(path) &&
+           hasExtension(policyBaseName(path), ".txt");
+}
+
+bool policyCanLaunchNso(const char* path) {
+    return path != NULL && policyCanDownload(path) &&
+           hasExtension(policyBaseName(path), ".nso");
+}
+
 bool policyCanCreateIn(const char* dir) {
     if (dir == NULL || policyValidatePath(dir) != POLICY_OK) {
         return false;

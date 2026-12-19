@@ -54,6 +54,12 @@ bool policyCanWrite(const char* path);
 // browse-only until its container format has been reviewed.
 bool policyCanDownload(const char* path);
 
+// True when the path is a readable .txt file.
+bool policyCanViewText(const char* path);
+
+// True when the path is a readable .nso file the loader can receive.
+bool policyCanLaunchNso(const char* path);
+
 // True when entries may be created directly inside dir; root is special
 // because creating "/nso" is allowed even though "/" itself is read-only.
 bool policyCanCreateIn(const char* dir);

@@ -87,3 +87,11 @@ int platAccept(int listenFd);
 int platPoll(struct pollfd* fds, size_t count, int timeoutMs);
 int platRecv(int fd, void* buffer, size_t length);
 int platSend(int fd, const void* buffer, size_t length);
+
+// Starts a non-blocking TCP connection to 127.0.0.1:port. Returns a socket
+// descriptor when the connect is in progress or already complete, -1 on an
+// immediate failure. *outConnected is true when the link is already up.
+int platConnect(uint16_t port, bool* outConnected, int* outErrno);
+
+// Returns the pending socket error and clears it; 0 means connected.
+int platSocketError(int fd);

@@ -262,6 +262,28 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
 #folders p { padding: 24px 12px; text-align: center; color: var(--muted); font-size: .9rem; }
 #move-note { margin-top: 12px; color: var(--muted); font-size: .86rem; }
 #name { display: block; width: 100%; margin-top: 16px; border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+#viewer { width: min(860px, 100% - 24px); }
+#viewer-title { padding-right: 36px; white-space: pre-wrap; }
+#viewer-meta { margin-top: 8px; color: var(--muted); font-size: .88rem; }
+#viewer-meta.error { color: #b70012; }
+#viewer-text {
+    margin: 16px 0 0;
+    padding: 14px;
+    max-height: 60vh;
+    overflow: auto;
+    background: var(--wash);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    font: .86rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+#launch-detail { margin-top: 12px; color: var(--muted); font-size: .9rem; }
+#launch-result { margin-top: 14px; font-size: .9rem; }
+#launch-result:empty { display: none; }
+#launch-result.error { color: #b70012; }
+#launch-result.success { color: #0c7a69; }
+#launch progress { margin-top: 8px; }
 
 @media (hover: hover) {
     #path a:hover, .entry-name:hover .filename { color: #c60014; }

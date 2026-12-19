@@ -122,6 +122,20 @@ static void testPolicy(void) {
     CHECK(policyCanDownload("/Nintendo/Contents/x") == false);
     CHECK(policyCanDownload("/.webfile-manager/journal") == false);
 
+    CHECK(policyCanViewText("/nso/notes.txt"));
+    CHECK(policyCanViewText("/NOTES.TXT"));
+    CHECK(!policyCanViewText("/nso/notes.md"));
+    CHECK(!policyCanViewText("/nso/txt"));
+    CHECK(!policyCanViewText("/Nintendo/Album/notes.txt"));
+    CHECK(!policyCanViewText("/.webfile-manager/notes.txt"));
+    CHECK(policyCanLaunchNso("/nso/hello.nso"));
+    CHECK(policyCanLaunchNso("/NSO/HELLO.NSO"));
+    CHECK(!policyCanLaunchNso("/nso/hello.nro"));
+    CHECK(!policyCanLaunchNso("/nso/nso"));
+    CHECK(!policyCanLaunchNso("/Nintendo/Album/hello.nso"));
+    CHECK(!policyCanLaunchNso("/.webfile-manager/hello.nso"));
+    CHECK(!policyCanLaunchNso("/main"));
+
     CHECK(policyCanCreateIn("/"));
     CHECK(policyCanCreateIn("/nso"));
     CHECK(!policyCanCreateIn("/Nintendo"));

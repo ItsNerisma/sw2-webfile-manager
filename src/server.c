@@ -22,6 +22,10 @@
 #define LISTENER_REFRESH_MS 30000ull
 #define PORT_FALLBACK_COUNT 4u
 #define LIST_MAX_ENTRIES 512u
+#define TEXT_PREVIEW_MAX_BYTES (256u * 1024u)
+#define LAUNCH_PORT 6767u
+#define LAUNCH_TIMEOUT_MS 60000ull
+#define LAUNCH_RESPONSE_BYTES 0x800u
 
 #define STAGING_DIR "/.webfile-manager"
 #define STAGING_TEMP "/.webfile-manager/upload.tmp"
@@ -32,9 +36,17 @@ typedef enum {
     CONN_FREE = 0,
     CONN_READ_HEADER,
     CONN_UPLOAD,
+    CONN_LAUNCH,
     CONN_SEND_HEADER,
     CONN_SEND_FILE,
 } ConnState;
+
+typedef enum {
+    LAUNCH_IDLE = 0,
+    LAUNCH_CONNECTING,
+    LAUNCH_SENDING,
+    LAUNCH_RECEIVING,
+} LaunchStage;
 
 typedef struct {
     ConnState state;
@@ -56,6 +68,16 @@ typedef struct {
     bool uploadTargetExisted;
     bool uploadInProgress;
     char uploadPath[POLICY_PATH_MAX];
+    int launcherFd;
+    PlatFile* launchFile;
+    int64_t launchFileSize;
+    int64_t launchFileOffset;
+    size_t launchChunkLength;
+    size_t launchChunkSent;
+    LaunchStage launchStage;
+    uint8_t launchResponse[12u + LAUNCH_RESPONSE_BYTES];
+    size_t launchResponseLength;
+    char launchPath[POLICY_PATH_MAX];
 } Connection;
 
 typedef struct {
@@ -77,6 +99,7 @@ static _Alignas(4096) uint8_t g_ioBuffer[IO_BUFFER_BYTES];
 static int g_listener = -1;
 static int g_transferConn = -1;
 static uint16_t g_port = 0;
+static uint16_t g_launchPort = LAUNCH_PORT;
 
 static uint32_t g_fsInitRc = 0;
 static bool g_netReady = false;
@@ -107,6 +130,12 @@ void serverSetSmDiagnostics(bool active, uint32_t stage, uint32_t rawResult,
     g_smResult = rawResult;
     g_smHasFs = hasFs;
     g_smHasFsProcess = hasFsProcess;
+}
+
+void serverSetLauncherPort(uint16_t port) {
+    if (port != 0) {
+        g_launchPort = port;
+    }
 }
 
 static const char* jsonBool(bool value) {
@@ -143,6 +172,7 @@ static void sendErrorJsonRaw(Connection* connection, int status,
                              const char* code, const char* message,
                              uint32_t rawResult);
 static void uploadCleanup(Connection* connection);
+static void launchRelease(Connection* connection);
 static void recoverStaging(void);
 static void finalizeUpload(Connection* connection);
 
@@ -349,6 +379,21 @@ static void uploadCleanup(Connection* connection) {
     }
 }
 
+static void launchRelease(Connection* connection) {
+    if (connection->launcherFd >= 0) {
+        platClose(connection->launcherFd);
+        connection->launcherFd = -1;
+    }
+    if (connection->launchFile != NULL) {
+        (void)platFileClose(connection->launchFile);
+        connection->launchFile = NULL;
+    }
+    if (g_transferConn == connIndex(connection)) {
+        g_transferConn = -1;
+    }
+    connection->launchStage = LAUNCH_IDLE;
+}
+
 static bool sdEnsureOpen(void) {
     if (platSdIsOpen()) {
         return true;
@@ -373,6 +418,7 @@ static void connectionReset(Connection* connection) {
     if (connection->state == CONN_FREE) {
         return;
     }
+    launchRelease(connection);
     const int index = connIndex(connection);
     if (connection->file != NULL) {
         (void)platFileClose(connection->file);
@@ -664,6 +710,10 @@ static void handleList(Connection* connection) {
         const bool canWrite = policyCanWrite(child);
         const bool canDownload =
             !entry->isDir && policyCanDownload(child);
+        const bool canView =
+            !entry->isDir && policyCanViewText(child);
+        const bool canLaunch =
+            !entry->isDir && policyCanLaunchNso(child);
         if (!firstEntry) {
             ok = httpBufAppendString(&body, ",");
         }
@@ -674,10 +724,11 @@ static void handleList(Connection* connection) {
                  httpBufAppendFormat(
                      &body,
                      ",\"type\":\"%s\",\"size\":%lld,\"canWrite\":%s,"
-                     "\"canDownload\":%s",
+                     "\"canDownload\":%s,\"canView\":%s,\"canLaunch\":%s",
                      entry->isDir ? "dir" : "file",
                      (long long)(entry->isDir ? 0 : entry->size),
-                     jsonBool(canWrite), jsonBool(canDownload)) &&
+                     jsonBool(canWrite), jsonBool(canDownload),
+                     jsonBool(canView), jsonBool(canLaunch)) &&
                  appendTimestamp(&body, "created", times.created) &&
                  appendTimestamp(&body, "modified", times.modified) &&
                  appendTimestamp(&body, "accessed", times.accessed) &&
@@ -804,6 +855,485 @@ static void handleDownload(Connection* connection) {
     connection->chunkLength = 0;
     connection->chunkSent = 0;
     sendResponse(connection, &headers);
+}
+
+static void handleText(Connection* connection) {
+    if (!sdEnsureOpen()) {
+        sendErrorJsonRaw(connection, 503, "sd_unavailable",
+                         "The SD card is not available.", g_sdOpenRc);
+        return;
+    }
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid path.");
+        return;
+    }
+    if (policyIsHidden(path)) {
+        sendError(connection, 404, "not_found", "No such file.");
+        return;
+    }
+    if (!policyCanViewText(path)) {
+        sendError(connection, 403, "read_forbidden",
+                  "Only readable .txt files can be viewed.");
+        return;
+    }
+    PlatStat stat;
+    PlatStatus status = platStat(path, &stat);
+    if (status != PLAT_OK) {
+        if (status == PLAT_NOT_FOUND) {
+            sendError(connection, 404, "not_found", "No such file.");
+        } else {
+            sendPlatError(connection, status, "read_failed",
+                          "Cannot open the file.");
+        }
+        return;
+    }
+    if (stat.isDir) {
+        sendError(connection, 400, "is_directory",
+                  "Path is a directory.");
+        return;
+    }
+    if (g_transferConn != -1) {
+        sendError(connection, 503, "busy",
+                  "Another transfer is already in progress.");
+        return;
+    }
+    PlatFile* file = NULL;
+    status = platFileOpenRead(path, &file);
+    if (status != PLAT_OK) {
+        sendPlatError(connection, status, "read_failed",
+                      "Cannot open the file.");
+        return;
+    }
+
+    int64_t previewSize = stat.size;
+    bool truncated = false;
+    if (previewSize > (int64_t)TEXT_PREVIEW_MAX_BYTES) {
+        previewSize = (int64_t)TEXT_PREVIEW_MAX_BYTES;
+        truncated = true;
+    }
+    if (previewSize < 0) {
+        previewSize = 0;
+    }
+
+    HttpBuffer headers;
+    httpBufInit(&headers);
+    const bool ok = httpBufAppendFormat(
+        &headers,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Content-Length: %lld\r\n"
+        "Content-Disposition: inline\r\n"
+        "X-File-Size: %lld\r\n"
+        "X-Preview-Truncated: %s\r\n"
+        "Connection: close\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "\r\n",
+        (long long)previewSize, (long long)stat.size,
+        truncated ? "true" : "false");
+    if (!ok) {
+        httpBufFree(&headers);
+        (void)platFileClose(file);
+        sendError(connection, 500, "response_failed",
+                  "Cannot build the response.");
+        return;
+    }
+
+    g_transferConn = connIndex(connection);
+    connection->file = file;
+    connection->fileSize = previewSize;
+    connection->fileOffset = 0;
+    connection->chunkLength = 0;
+    connection->chunkSent = 0;
+    sendResponse(connection, &headers);
+}
+
+/* ----- NSO launch ----- */
+
+static uint32_t readLe32(const uint8_t* data) {
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+// The loader reads exactly the bytes covered by the NSO header segment table;
+// trailing bytes would stay in the stream and can block its reply.
+static bool nsoImageSizeFromHeader(const uint8_t* header, uint64_t* sizeOut) {
+    if (memcmp(header, "NSO0", 4) != 0) {
+        return false;
+    }
+    const uint32_t flags = readLe32(header + 0x0c);
+    uint64_t end = 0x100u;
+    for (uint32_t index = 0; index < 3u; index++) {
+        const uint32_t fileOffset =
+            readLe32(header + 0x10u + index * 0x10u);
+        const uint32_t memorySize =
+            readLe32(header + 0x18u + index * 0x10u);
+        const uint32_t compressedSize =
+            readLe32(header + 0x60u + index * 4u);
+        const uint32_t fileSize =
+            (flags & (1u << index)) != 0 ? compressedSize : memorySize;
+        const uint64_t segmentEnd =
+            (uint64_t)fileOffset + (uint64_t)fileSize;
+        if (segmentEnd > 0xffffffffull) {
+            return false;
+        }
+        if (segmentEnd > end) {
+            end = segmentEnd;
+        }
+    }
+    if (end <= 0x100u) {
+        return false;
+    }
+    *sizeOut = end;
+    return true;
+}
+
+static void launchFail(Connection* connection, int status, const char* code,
+                       const char* message) {
+    launchRelease(connection);
+    sendError(connection, status, code, message);
+}
+
+static bool parseLoaderPid(const uint8_t* payload, size_t length,
+                           uint32_t* pidOut) {
+    if (length < 5u || memcmp(payload, "pid=", 4) != 0) {
+        return false;
+    }
+    size_t at = 4;
+    uint64_t value = 0;
+    bool digits = false;
+    while (at < length && payload[at] >= '0' && payload[at] <= '9') {
+        digits = true;
+        value = value * 10u + (uint64_t)(payload[at] - '0');
+        if (value > 0xffffffffull) {
+            return false;
+        }
+        at++;
+    }
+    if (!digits) {
+        return false;
+    }
+    while (at < length && (payload[at] == '\n' || payload[at] == '\r')) {
+        at++;
+    }
+    if (at != length) {
+        return false;
+    }
+    *pidOut = (uint32_t)value;
+    return true;
+}
+
+static void copyLoaderDetail(const uint8_t* payload, size_t length, char* out,
+                             size_t capacity) {
+    if (capacity == 0) {
+        return;
+    }
+    size_t start = 0;
+    size_t end = length;
+    while (start < end &&
+           (payload[start] == ' ' || payload[start] == '\t' ||
+            payload[start] == '\r' || payload[start] == '\n')) {
+        start++;
+    }
+    while (end > start &&
+           (payload[end - 1] == ' ' || payload[end - 1] == '\t' ||
+            payload[end - 1] == '\r' || payload[end - 1] == '\n')) {
+        end--;
+    }
+    size_t copy = end - start;
+    if (copy >= capacity) {
+        copy = capacity - 1;
+    }
+    for (size_t i = 0; i < copy; i++) {
+        const uint8_t c = payload[start + i];
+        out[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    out[copy] = '\0';
+}
+
+static void completeLaunch(Connection* connection, uint16_t loaderStatus,
+                           const uint8_t* payload, uint32_t payloadLength) {
+    if (loaderStatus == 0) {
+        uint32_t pid = 0;
+        if (!parseLoaderPid(payload, payloadLength, &pid)) {
+            launchFail(connection, 502, "launch_failed",
+                       "The loader returned an unexpected reply.");
+            return;
+        }
+        HttpBuffer body;
+        httpBufInit(&body);
+        const bool ok =
+            httpBufAppendString(&body, "{\"path\":") &&
+            httpBufAppendJsonString(&body, connection->launchPath) &&
+            httpBufAppendFormat(&body, ",\"pid\":%u}", (unsigned)pid);
+        if (!ok) {
+            httpBufFree(&body);
+            launchRelease(connection);
+            connectionReset(connection);
+            return;
+        }
+        launchRelease(connection);
+        sendJsonBody(connection, 200, &body);
+        return;
+    }
+
+    char detail[256];
+    copyLoaderDetail(payload, payloadLength, detail, sizeof(detail));
+    if (loaderStatus == 4u) {
+        launchFail(connection, 409, "loader_busy",
+                   "The console loader is busy.");
+        return;
+    }
+    char message[320];
+    if (loaderStatus == 3u) {
+        if (detail[0] != '\0') {
+            snprintf(message, sizeof(message),
+                     "The loader rejected the NSO image: %s", detail);
+        } else {
+            snprintf(message, sizeof(message),
+                     "The loader rejected the NSO image.");
+        }
+        launchFail(connection, 400, "invalid_nso", message);
+        return;
+    }
+    if (loaderStatus == 5u) {
+        if (detail[0] != '\0') {
+            snprintf(message, sizeof(message), "The loader failed: %s",
+                     detail);
+        } else {
+            snprintf(message, sizeof(message),
+                     "The loader failed to start the NSO.");
+        }
+        launchFail(connection, 502, "launch_failed", message);
+        return;
+    }
+    if (detail[0] != '\0') {
+        snprintf(message, sizeof(message),
+                 "The loader refused the request (status %u): %s",
+                 (unsigned)loaderStatus, detail);
+    } else {
+        snprintf(message, sizeof(message),
+                 "The loader refused the request (status %u).",
+                 (unsigned)loaderStatus);
+    }
+    launchFail(connection, 502, "launch_failed", message);
+}
+
+static void handleLaunch(Connection* connection) {
+    if (!sdEnsureOpen()) {
+        sendErrorJsonRaw(connection, 503, "sd_unavailable",
+                         "The SD card is not available.", g_sdOpenRc);
+        return;
+    }
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid path.");
+        return;
+    }
+    if (policyIsHidden(path)) {
+        sendError(connection, 404, "not_found", "No such file.");
+        return;
+    }
+    if (!policyCanLaunchNso(path)) {
+        sendError(connection, 403, "launch_forbidden",
+                  "Only readable .nso files can be launched.");
+        return;
+    }
+    PlatStat stat;
+    PlatStatus status = platStat(path, &stat);
+    if (status == PLAT_NOT_FOUND) {
+        sendError(connection, 404, "not_found", "No such file.");
+        return;
+    }
+    if (status != PLAT_OK) {
+        sendPlatError(connection, status, "launch_failed",
+                      "Cannot check the file.");
+        return;
+    }
+    if (stat.isDir) {
+        sendError(connection, 400, "is_directory", "Path is not a file.");
+        return;
+    }
+    if (stat.size < 0x100 || (uint64_t)stat.size > 0xffffffffull) {
+        sendError(connection, 400, "invalid_nso", "Not a valid NSO image.");
+        return;
+    }
+    if (g_transferConn != -1) {
+        sendError(connection, 503, "busy",
+                  "Another transfer is already in progress.");
+        return;
+    }
+    PlatFile* file = NULL;
+    status = platFileOpenRead(path, &file);
+    if (status != PLAT_OK) {
+        sendPlatError(connection, status, "launch_failed",
+                      "Cannot open the file.");
+        return;
+    }
+    uint8_t header[0x100];
+    size_t got = 0;
+    status = platFileRead(file, 0, header, sizeof(header), &got);
+    uint64_t imageSize = 0;
+    if (status != PLAT_OK || got != sizeof(header) ||
+        !nsoImageSizeFromHeader(header, &imageSize)) {
+        (void)platFileClose(file);
+        sendError(connection, 400, "invalid_nso", "Not a valid NSO image.");
+        return;
+    }
+    if (imageSize > (uint64_t)stat.size) {
+        (void)platFileClose(file);
+        sendError(connection, 400, "invalid_nso",
+                  "The NSO file is smaller than its header declares.");
+        return;
+    }
+
+    int connectError = 0;
+    bool connected = false;
+    const int launcherFd = platConnect(g_launchPort, &connected, &connectError);
+    if (launcherFd < 0) {
+        (void)platFileClose(file);
+        sendError(connection, 503, "loader_unavailable",
+                  "CivSwitchNativeLoader is not answering on port 6767.");
+        return;
+    }
+
+    memcpy(connection->launchPath, path, strlen(path) + 1);
+    connection->launcherFd = launcherFd;
+    connection->launchFile = file;
+    connection->launchFileSize = (int64_t)imageSize;
+    connection->launchFileOffset = 0;
+    connection->launchChunkLength = 0;
+    connection->launchChunkSent = 0;
+    connection->launchResponseLength = 0;
+    connection->launchStage = connected ? LAUNCH_SENDING : LAUNCH_CONNECTING;
+    connection->state = CONN_LAUNCH;
+    connection->lastActivityMs = platNowMs();
+    g_transferConn = connIndex(connection);
+}
+
+static void handleLaunchEvent(Connection* connection, short revents) {
+    const uint64_t now = platNowMs();
+    switch (connection->launchStage) {
+    case LAUNCH_CONNECTING: {
+        if ((revents & (POLLOUT | POLLERR | POLLHUP)) == 0) {
+            return;
+        }
+        const int socketError = platSocketError(connection->launcherFd);
+        if (socketError != 0) {
+            launchFail(connection, 503, "loader_unavailable",
+                       "CivSwitchNativeLoader is not answering on port 6767.");
+            return;
+        }
+        connection->lastActivityMs = now;
+        connection->launchStage = LAUNCH_SENDING;
+        return;
+    }
+    case LAUNCH_SENDING: {
+        if ((revents & (POLLOUT | POLLERR | POLLHUP)) == 0) {
+            return;
+        }
+        if (connection->launchChunkSent < connection->launchChunkLength) {
+            const int sent = platSend(
+                connection->launcherFd,
+                g_ioBuffer + connection->launchChunkSent,
+                connection->launchChunkLength - connection->launchChunkSent);
+            if (sent == -1) {
+                return;
+            }
+            if (sent < 0) {
+                launchFail(connection, 503, "loader_unavailable",
+                           "The console loader closed the connection.");
+                return;
+            }
+            connection->launchChunkSent += (size_t)sent;
+            connection->lastActivityMs = now;
+            if (connection->launchChunkSent < connection->launchChunkLength) {
+                return;
+            }
+        }
+        if (connection->launchFileOffset >= connection->launchFileSize) {
+            connection->launchStage = LAUNCH_RECEIVING;
+            connection->launchResponseLength = 0;
+            connection->lastActivityMs = now;
+            return;
+        }
+        const int64_t remaining =
+            connection->launchFileSize - connection->launchFileOffset;
+        const size_t want = remaining > (int64_t)IO_BUFFER_BYTES
+                                ? IO_BUFFER_BYTES
+                                : (size_t)remaining;
+        size_t got = 0;
+        const PlatStatus status = platFileRead(
+            connection->launchFile, connection->launchFileOffset, g_ioBuffer,
+            want, &got);
+        if (status != PLAT_OK || got == 0) {
+            launchFail(connection, 500, "launch_read_failed",
+                       "Cannot read the NSO file.");
+            return;
+        }
+        connection->launchFileOffset += (int64_t)got;
+        connection->launchChunkLength = got;
+        connection->launchChunkSent = 0;
+        connection->lastActivityMs = now;
+        return;
+    }
+    case LAUNCH_RECEIVING: {
+        if ((revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
+            return;
+        }
+        const size_t capacity = sizeof(connection->launchResponse) -
+                                connection->launchResponseLength;
+        if (capacity == 0) {
+            launchFail(connection, 502, "launch_failed",
+                       "The loader response is too large.");
+            return;
+        }
+        const int got = platRecv(
+            connection->launcherFd,
+            connection->launchResponse + connection->launchResponseLength,
+            capacity);
+        if (got == -1) {
+            return;
+        }
+        if (got <= 0) {
+            launchFail(connection, 502, "launch_failed",
+                       "The loader closed the connection without a response.");
+            return;
+        }
+        connection->launchResponseLength += (size_t)got;
+        connection->lastActivityMs = now;
+        if (connection->launchResponseLength < 12u) {
+            return;
+        }
+        const uint8_t* frame = connection->launchResponse;
+        if (memcmp(frame, "CNL1", 4) != 0) {
+            launchFail(connection, 502, "launch_failed",
+                       "The loader sent an unexpected response.");
+            return;
+        }
+        const uint16_t status =
+            (uint16_t)(frame[4] | ((uint16_t)frame[5] << 8));
+        const uint16_t reserved =
+            (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8));
+        const uint32_t length = readLe32(frame + 8);
+        if (reserved != 0 || length > LAUNCH_RESPONSE_BYTES) {
+            launchFail(connection, 502, "launch_failed",
+                       "The loader sent an invalid response header.");
+            return;
+        }
+        const size_t total = 12u + (size_t)length;
+        if (connection->launchResponseLength < total) {
+            return;
+        }
+        completeLaunch(connection, status, frame + 12, length);
+        return;
+    }
+    default:
+        break;
+    }
 }
 
 static void handleUploadReadable(Connection* connection);
@@ -1326,7 +1856,9 @@ enum {
     EP_VOLUMES,
     EP_LIST,
     EP_DOWNLOAD,
+    EP_TEXT,
     EP_UPLOAD,
+    EP_LAUNCH,
     EP_FOLDER,
     EP_RENAME,
     EP_MOVE,
@@ -1349,7 +1881,9 @@ static const Endpoint g_endpoints[EP_COUNT] = {
     [EP_VOLUMES] = {"/api/volumes", "GET"},
     [EP_LIST] = {"/api/list", "GET"},
     [EP_DOWNLOAD] = {"/api/download", "GET"},
+    [EP_TEXT] = {"/api/text", "GET"},
     [EP_UPLOAD] = {"/api/upload", "POST"},
+    [EP_LAUNCH] = {"/api/launch", "POST"},
     [EP_FOLDER] = {"/api/folder", "POST"},
     [EP_RENAME] = {"/api/rename", "POST"},
     [EP_MOVE] = {"/api/move", "POST"},
@@ -1425,8 +1959,14 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
     case EP_DOWNLOAD:
         handleDownload(connection);
         break;
+    case EP_TEXT:
+        handleText(connection);
+        break;
     case EP_UPLOAD:
         handleUpload(connection, headerBytes);
+        break;
+    case EP_LAUNCH:
+        handleLaunch(connection);
         break;
     case EP_FOLDER:
         handleFolder(connection);
@@ -1572,6 +2112,7 @@ static void handleSendFile(Connection* connection) {
 static void initConnection(Connection* connection, int fd, uint64_t now) {
     memset(connection, 0, sizeof(*connection));
     connection->fd = fd;
+    connection->launcherFd = -1;
     connection->state = CONN_READ_HEADER;
     connection->lastActivityMs = now;
     httpBufInit(&connection->outgoing);
@@ -1658,9 +2199,9 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
             continue;
         }
 
-        struct pollfd fds[1 + MAX_CONNECTIONS];
+        struct pollfd fds[2 + MAX_CONNECTIONS];
         memset(fds, 0, sizeof(fds));
-        for (size_t i = 0; i < 1 + MAX_CONNECTIONS; i++) {
+        for (size_t i = 0; i < 2 + MAX_CONNECTIONS; i++) {
             fds[i].fd = -1;
             fds[i].events = 0;
             fds[i].revents = 0;
@@ -1669,21 +2210,36 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
         if (g_listener >= 0) {
             fds[0].events = POLLIN;
         }
+        int launchIndex = -1;
         for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
             const Connection* connection = &g_connections[i];
             if (connection->state == CONN_FREE) {
                 continue;
             }
-            fds[1 + i].fd = connection->fd;
-            fds[1 + i].events =
-                (connection->state == CONN_READ_HEADER ||
-                 connection->state == CONN_UPLOAD)
+            if (connection->state == CONN_LAUNCH) {
+                launchIndex = (int)i;
+            }
+            fds[2 + i].fd = connection->fd;
+            fds[2 + i].events =
+                connection->state == CONN_READ_HEADER ||
+                        connection->state == CONN_UPLOAD
                     ? POLLIN
-                    : POLLOUT;
+                    : (connection->state == CONN_LAUNCH ? 0 : POLLOUT);
+        }
+        if (launchIndex >= 0) {
+            const Connection* launch = &g_connections[launchIndex];
+            if (launch->launcherFd >= 0) {
+                fds[1].fd = launch->launcherFd;
+                if (launch->launchStage == LAUNCH_CONNECTING ||
+                    launch->launchStage == LAUNCH_SENDING) {
+                    fds[1].events = POLLOUT;
+                } else if (launch->launchStage == LAUNCH_RECEIVING) {
+                    fds[1].events = POLLIN;
+                }
+            }
         }
 
-        const int ready =
-            platPoll(fds, 1 + MAX_CONNECTIONS, 1000);
+        const int ready = platPoll(fds, 2 + MAX_CONNECTIONS, 1000);
         if (ready < 0) {
             if (g_listener >= 0) {
                 platClose(g_listener);
@@ -1728,12 +2284,17 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                     }
                 }
             }
+            if (launchIndex >= 0 &&
+                g_connections[launchIndex].state == CONN_LAUNCH &&
+                fds[1].revents != 0) {
+                handleLaunchEvent(&g_connections[launchIndex], fds[1].revents);
+            }
             for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
                 Connection* connection = &g_connections[i];
                 if (connection->state == CONN_FREE) {
                     continue;
                 }
-                const short revents = fds[1 + i].revents;
+                const short revents = fds[2 + i].revents;
                 if (revents == 0) {
                     continue;
                 }
@@ -1751,6 +2312,8 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                     if ((revents & (POLLIN | POLLHUP)) != 0) {
                         handleUploadReadable(connection);
                     }
+                    break;
+                case CONN_LAUNCH:
                     break;
                 case CONN_SEND_HEADER:
                     if ((revents & (POLLOUT | POLLHUP)) != 0) {
@@ -1775,11 +2338,20 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
             if (connection->state == CONN_FREE) {
                 continue;
             }
-            const uint64_t limit = connection->state == CONN_READ_HEADER
-                                       ? READ_TIMEOUT_MS
-                                       : TRANSFER_TIMEOUT_MS;
+            const uint64_t limit =
+                connection->state == CONN_READ_HEADER
+                    ? READ_TIMEOUT_MS
+                    : (connection->state == CONN_LAUNCH ? LAUNCH_TIMEOUT_MS
+                                                        : TRANSFER_TIMEOUT_MS);
             if (after - connection->lastActivityMs > limit) {
-                connectionReset(connection);
+                if (connection->state == CONN_LAUNCH) {
+                    launchRelease(connection);
+                    sendErrorJsonRaw(connection, 504, "loader_timeout",
+                                     "The console loader did not answer.",
+                                     0);
+                } else {
+                    connectionReset(connection);
+                }
             }
         }
     }

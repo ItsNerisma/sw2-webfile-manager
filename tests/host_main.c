@@ -24,6 +24,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "invalid port: %s\n", argv[2]);
         return 2;
     }
+    const char* launchPortText = getenv("WEBFILE_LAUNCH_PORT");
+    if (launchPortText != NULL && *launchPortText != '\0') {
+        char* launchEnd = NULL;
+        const long launchPort = strtol(launchPortText, &launchEnd, 10);
+        if (launchEnd == launchPortText || *launchEnd != '\0' ||
+            launchPort <= 0 || launchPort > 65535) {
+            fprintf(stderr, "invalid launch port: %s\n", launchPortText);
+            return 2;
+        }
+        serverSetLauncherPort((uint16_t)launchPort);
+    }
     printf("host server on 127.0.0.1:%ld root=%s\n", port, argv[1]);
     fflush(stdout);
     return serverRun((uint16_t)port, fsInitRc);

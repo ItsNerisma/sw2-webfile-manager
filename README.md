@@ -13,6 +13,8 @@ Implemented as an SD-card-only MVP for development and debugging:
 - file upload in 64 KiB chunks with 64 MiB kept free, staged before replacement
   and an interrupted upload leaves the previous file intact
 - new folder, rename, move and delete. Select multiple writable files or folders with the checkboxes, or hold Shift to select a range. Deleting a folder removes its contents after confirmation.
+- `.txt` files open in a browser preview limited to the first 256 KiB; the rest stays available through Download.
+- clicking a readable `.nso` file opens a launch confirmation, then streams the image to CivSwitchNativeLoader on the console's loopback port 6767.
 - `/api/health` for startup diagnostics when stdout is not visible
 - child SM handshake expected by CivSwitchNativeLoader; the loader answers `pid=...` and the result is reported as `smProxy`/`smStage`/`smResult`
 
@@ -71,11 +73,13 @@ make clean      # removes build/
 | `GET /api/volumes` | SD card state and free/total capacity |
 | `GET /api/list?path=/dir` | Directory listing with per-entry capabilities |
 | `GET /api/download?path=/file` | Download one file |
+| `GET /api/text?path=/file.txt` | Preview a readable `.txt` file inline (first 256 KiB) |
 | `POST /api/upload?path=/file&overwrite=0\|1` | Upload raw body (`Content-Length` required) |
 | `POST /api/folder?path=/dir` | Create one folder |
 | `POST /api/rename?path=/old&name=new` | Rename within the same folder |
 | `POST /api/move?path=/old/file&destination=/new` | Move a file or folder to an existing SD directory without replacing anything |
 | `DELETE /api/file?path=/entry` | Delete a file or a folder tree |
+| `POST /api/launch?path=/file.nso` | Send a readable `.nso` to the console loader on port 6767 |
 
 The browser sends one request per selected entry. A failed move or deletion does not undo earlier successes. The browser lists failed entries and their errors.
 
@@ -95,6 +99,12 @@ The loader launches detached NSOs under a real title's NPDM, so filesystem and
 network permissions depend on that donor title. The server starts its HTTP
 listener even when the SD card cannot be opened and reports the failing result
 code in `/api/health` and `/api/volumes`.
+
+Launching an NSO sends its raw image to CivSwitchNativeLoader over loopback
+`127.0.0.1:6767`; the browser never speaks that protocol directly. The loader
+replaces `sd:/main` and starts the NSO under the donor NPDM, so the image must
+answer the loader's child SM handshake. A loader busy or failure reply is
+reported in the launch dialog.
 
 ## License
 

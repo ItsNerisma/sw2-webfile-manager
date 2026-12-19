@@ -39,6 +39,8 @@
         moveHere: document.getElementById("move-here"),
         moveNote: document.getElementById("move-note"),
         batch: document.getElementById("batch"),
+        viewer: document.getElementById("viewer"),
+        launch: document.getElementById("launch"),
         status: document.getElementById("status"),
         progress: document.getElementById("progress"),
         progressBar: document.getElementById("progress-bar"),
@@ -178,6 +180,111 @@
         return link;
     }
 
+    let viewerRequest = 0;
+    async function openText(entry) {
+        const request = ++viewerRequest;
+        const path = joinPath(state.path, entry.name);
+        els.details.close();
+        document.getElementById("viewer-title").replaceChildren(
+            icon("file"), element("span", "", entry.name)
+        );
+        const meta = document.getElementById("viewer-meta");
+        const content = document.getElementById("viewer-text");
+        const download = document.getElementById("viewer-download");
+        meta.textContent = "Loading…";
+        meta.classList.remove("error");
+        content.textContent = "";
+        download.href = "/api/download?path=" + encodePath(path);
+        download.title = "Download " + entry.name;
+        els.viewer.showModal();
+        try {
+            const response = await fetch("/api/text?path=" + encodePath(path));
+            const text = await response.text();
+            if (request !== viewerRequest || !els.viewer.open) return;
+            if (!response.ok) {
+                let message = "Cannot read the file (" + response.status + ").";
+                try {
+                    const payload = JSON.parse(text);
+                    if (payload && payload.error && payload.error.message) {
+                        message = payload.error.message;
+                    }
+                } catch (_) {
+                    // Keep the status-based message when the body is not JSON.
+                }
+                throw new Error(message);
+            }
+            const details = [state.volumeId + ":" + path];
+            const sizeHeader = response.headers.get("X-File-Size");
+            const fullSize = sizeHeader === null ? NaN : Number(sizeHeader);
+            if (Number.isFinite(fullSize) && fullSize >= 0) {
+                details.push(formatBytes(fullSize));
+            }
+            if (response.headers.get("X-Preview-Truncated") === "true") {
+                details.push("Only the beginning is shown; download the file to read the rest.");
+            }
+            meta.textContent = details.join(" · ");
+            content.textContent = text || "This file is empty.";
+        } catch (error) {
+            if (request !== viewerRequest || !els.viewer.open) return;
+            meta.textContent = error.message;
+            meta.classList.add("error");
+        }
+    }
+
+    let launchSequence = 0;
+    function confirmLaunch(entry) {
+        if (!entry.canLaunch) return;
+        const path = joinPath(state.path, entry.name);
+        const sequence = ++launchSequence;
+        els.details.close();
+        document.getElementById("launch-title").replaceChildren(
+            icon("nso"), element("span", "", entry.name)
+        );
+        document.getElementById("launch-detail").textContent =
+            "This sends " + entry.name + " to CivSwitchNativeLoader on the console's port 6767. " +
+            "The loader replaces sd:/main and starts the NSO under the donor title's NPDM.";
+        const result = document.getElementById("launch-result");
+        const progress = document.getElementById("launch-progress");
+        const confirm = document.getElementById("launch-confirm");
+        const cancel = document.getElementById("launch-cancel");
+        result.textContent = "";
+        result.classList.remove("error", "success");
+        progress.hidden = true;
+        confirm.hidden = false;
+        confirm.disabled = false;
+        cancel.disabled = false;
+        cancel.textContent = "Cancel";
+        confirm.onclick = async () => {
+            confirm.disabled = true;
+            cancel.disabled = true;
+            progress.hidden = false;
+            result.classList.remove("error", "success");
+            result.textContent = "Sending " + entry.name + " to the loader…";
+            try {
+                const payload = await fetchJson(
+                    "/api/launch?path=" + encodePath(path), { method: "POST" }
+                );
+                if (sequence !== launchSequence || !els.launch.open) return;
+                result.textContent = "Launched " + entry.name + " (pid " + payload.pid + ").";
+                result.classList.add("success");
+                setStatus("Launched " + entry.name + " (pid " + payload.pid + ").");
+            } catch (error) {
+                if (sequence !== launchSequence || !els.launch.open) return;
+                result.textContent = "Launch failed: " + error.message;
+                result.classList.add("error");
+            } finally {
+                if (sequence === launchSequence && els.launch.open) {
+                    progress.hidden = true;
+                    confirm.hidden = true;
+                    cancel.disabled = false;
+                    cancel.textContent = "Close";
+                }
+            }
+        };
+        cancel.onclick = () => els.launch.close();
+        els.launch.showModal();
+    }
+
     function showDetails(entry) {
         const title = document.getElementById("entry-title");
         title.replaceChildren(icon(entryKind(entry)), element("span", "", entry.name));
@@ -204,6 +311,16 @@
             rename.onclick = () => renameEntry(entry);
             move.onclick = () => chooseDestination([entry]);
             actions.append(remove, rename, move);
+        }
+        if (entry.canLaunch) {
+            const launch = element("button", "primary", "Launch");
+            launch.onclick = () => confirmLaunch(entry);
+            actions.append(launch);
+        }
+        if (entry.canView) {
+            const view = element("button", "", "View");
+            view.onclick = () => openText(entry);
+            actions.append(view);
         }
         if (entry.canDownload) actions.append(downloadLink(entry, true));
         els.details.showModal();
@@ -277,7 +394,11 @@
         name.append(icon(entryKind(entry)), element("span", "filename", entry.name));
         name.onclick = entry.type === "dir"
             ? () => navigate(joinPath(state.path, entry.name))
-            : () => showDetails(entry);
+            : entry.canView
+                ? () => openText(entry)
+                : entry.canLaunch
+                    ? () => confirmLaunch(entry)
+                    : () => showDetails(entry);
         if (!entry.canWrite) {
             const lock = element("span", "badge");
             lock.title = "Read-only";
@@ -740,6 +861,13 @@
     document.getElementById("delete-selected").onclick = () => deleteEntries(selectedEntries());
     document.getElementById("move-cancel").onclick = () => els.picker.close();
     document.getElementById("cancel").onclick = () => els.edit.close("cancel");
+    document.getElementById("viewer-close").onclick = () => els.viewer.close();
+    els.viewer.addEventListener("close", () => {
+        viewerRequest += 1;
+    });
+    els.launch.addEventListener("close", () => {
+        launchSequence += 1;
+    });
     els.uploadButton.onclick = () => els.uploadInput.click();
     els.up.addEventListener("click", function () {
         navigate(parentPath(state.path));

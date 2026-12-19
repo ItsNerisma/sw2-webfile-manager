@@ -148,6 +148,27 @@
     <ul class="items" id="failures"></ul>
     <form method="dialog" class="controls" id="batch-done" hidden><button>Close</button></form>
 </dialog>
+<dialog id="viewer" aria-labelledby="viewer-title">
+    <form method="dialog"><button class="quiet close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></form>
+    <h2 id="viewer-title"></h2>
+    <p id="viewer-meta" role="status"></p>
+    <pre id="viewer-text" tabindex="0"></pre>
+    <div class="controls">
+        <a id="viewer-download" class="button" download><svg class="icon"><use href="#i-download"/></svg>Download</a>
+        <button id="viewer-close" type="button">Close</button>
+    </div>
+</dialog>
+<dialog id="launch" aria-labelledby="launch-title">
+    <form method="dialog"><button class="quiet close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></form>
+    <h2 id="launch-title"></h2>
+    <p id="launch-detail"></p>
+    <p id="launch-result" role="status"></p>
+    <progress id="launch-progress" aria-label="Sending NSO to the loader" hidden></progress>
+    <div class="controls">
+        <button id="launch-cancel" type="button">Cancel</button>
+        <button id="launch-confirm" class="primary" type="button">Launch</button>
+    </div>
+</dialog>
 <script src="/app.js"></script>
 </body>
 </html>

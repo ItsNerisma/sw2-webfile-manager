@@ -6,9 +6,11 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -33,13 +35,17 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, root, port):
+    def __init__(self, binary, root, port, env=None):
         self.port = port
+        process_env = os.environ.copy()
+        if env:
+            process_env.update(env)
         self.process = subprocess.Popen(
             [binary, str(root), str(port)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            env=process_env,
         )
         deadline = time.time() + 5.0
         while time.time() < deadline:
@@ -104,6 +110,102 @@ def read_raw_response(sock):
     status_line = head.split(b"\r\n", 1)[0]
     status = int(status_line.split()[1])
     return status, head, body
+
+
+FRAME_BYTES = 12
+
+
+def build_cnl1_response(status, text):
+    payload = text.encode("utf-8") if isinstance(text, str) else text
+    return struct.pack("<4sHHI", b"CNL1", status, 0, len(payload)) + payload
+
+
+def build_nso(size=0x200):
+    image = bytearray(size)
+    image[0:4] = b"NSO0"
+    struct.pack_into("<I", image, 0x0C, 0)
+    struct.pack_into("<I", image, 0x10, 0x100)
+    struct.pack_into("<I", image, 0x18, size - 0x100)
+    for offset in range(0x100, size):
+        image[offset] = (offset * 7) & 0xFF
+    return bytes(image)
+
+
+class FakeLoader:
+    def __init__(self, port=0):
+        self.lock = threading.Lock()
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(("127.0.0.1", port))
+        self.port = self.socket.getsockname()[1]
+        self.socket.listen(4)
+        self.socket.settimeout(0.1)
+        self.script = []
+        self.connections = []
+        self.accepted = 0
+        self.running = True
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def queue(self, expected_bytes, status=0, text=b"pid=219\n", delay=0.0):
+        entry = {
+            "expected": expected_bytes,
+            "status": status,
+            "text": text,
+            "delay": delay,
+            "received": bytearray(),
+            "received_event": threading.Event(),
+            "done": threading.Event(),
+        }
+        with self.lock:
+            self.script.append(entry)
+        return entry
+
+    def _serve(self):
+        while self.running:
+            try:
+                connection, _ = self.socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.accepted += 1
+            with self.lock:
+                entry = self.script.pop(0) if self.script else None
+            if entry is None:
+                connection.close()
+                continue
+            connection.settimeout(5)
+            try:
+                received = entry["received"]
+                while len(received) < entry["expected"]:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                if len(received) >= entry["expected"]:
+                    entry["received_event"].set()
+                    if entry["delay"]:
+                        time.sleep(entry["delay"])
+                    connection.sendall(
+                        build_cnl1_response(entry["status"], entry["text"])
+                    )
+            except OSError:
+                pass
+            finally:
+                entry["received_event"].set()
+                with self.lock:
+                    self.connections.append(entry)
+                entry["done"].set()
+                connection.close()
+
+    def stop(self):
+        self.running = False
+        try:
+            self.socket.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
 
 
 def run(root, port):
@@ -175,6 +277,41 @@ def run(root, port):
     check(created is None or 0 < created <= time.time(), "file birth time or null")
     check(entries["hello.nso"]["canDownload"] is True, "nso download flag")
     check(entries["hello.nso"]["canWrite"] is True, "nso write flag")
+    check(entries["hello.nso"]["canLaunch"] is True, "nso launch flag")
+    check(entries["hello.nso"]["canView"] is False, "nso view flag")
+    check(entries["notes.txt"]["canView"] is True, "txt view flag")
+    check(entries["notes.txt"]["canLaunch"] is False, "txt launch flag")
+
+    # Text preview streams readable .txt files and caps large ones.
+    notes = b"line one\nline two\n"
+    status, headers, data = request(
+        port, "GET", "/api/text?path=" + quote("/nso/notes.txt")
+    )
+    check(status == 200 and data == notes, f"text preview {status}")
+    check(
+        headers.get("Content-Type") == "text/plain; charset=utf-8",
+        "text preview content type",
+    )
+    check(headers.get("Content-Disposition") == "inline", "text preview inline")
+    check(headers.get("X-Preview-Truncated") == "false", "small text not truncated")
+    check(headers.get("X-File-Size") == str(len(notes)), "text preview full size")
+    big_text = (root / "nso" / "big.txt").read_bytes()
+    status, headers, data = request(
+        port, "GET", "/api/text?path=" + quote("/nso/big.txt")
+    )
+    check(status == 200 and data == big_text[: 256 * 1024], "large text preview bytes")
+    check(headers.get("X-Preview-Truncated") == "true", "large text truncated")
+    check(headers.get("X-File-Size") == str(len(big_text)), "large text full size")
+    for path, expected in (
+        ("/nso/hello.nso", 403),
+        ("/Nintendo/Album/photo.jpg", 403),
+        ("/.webfile-manager/existing.txt", 404),
+        ("/nso/missing.txt", 404),
+    ):
+        status, payload, _ = json_request(
+            port, "GET", "/api/text?path=" + quote(path)
+        )
+        check(status == expected, f"text refusal {path}: {status} {payload}")
 
     status, listing, _ = json_request(port, "GET", "/api/list?path=%2FNintendo")
     check(status == 200, "Nintendo listing status")
@@ -432,6 +569,124 @@ def run(root, port):
     check(status == 200 and len(data) == len(payload), "download after upload")
 
 
+def run_launches(root, port, launch_port):
+    status, payload, _ = json_request(
+        port, "POST", "/api/launch?path=" + quote("/nso/good.nso")
+    )
+    check(
+        status == 503 and payload["error"]["code"] == "loader_unavailable",
+        f"launch without loader: {status} {payload}",
+    )
+
+    loader = FakeLoader(launch_port)
+    try:
+        def launch(path):
+            return json_request(port, "POST", "/api/launch?path=" + quote(path))
+
+        for path, expected, code in (
+            ("/nso/notes.txt", 403, "launch_forbidden"),
+            ("/Nintendo/Album/photo.jpg", 403, "launch_forbidden"),
+            ("/.webfile-manager/existing.txt", 404, "not_found"),
+            ("/nso/missing.nso", 404, "not_found"),
+            ("/nso/hello.nso", 400, "invalid_nso"),
+            ("/nso/truncated.nso", 400, "invalid_nso"),
+        ):
+            status, payload, _ = launch(path)
+            check(
+                status == expected and payload["error"]["code"] == code,
+                f"launch refusal {path}: {status} {payload}",
+            )
+        status, _, _ = json_request(
+            port, "GET", "/api/launch?path=" + quote("/nso/good.nso")
+        )
+        check(status == 405, "launch method check")
+        status, _, _ = request(
+            port,
+            "POST",
+            "/api/launch?path=" + quote("/nso/good.nso"),
+            body=b"x",
+        )
+        check(status == 400, "launch rejects request body")
+        time.sleep(0.05)
+        check(loader.accepted == 0, f"invalid launches connected: {loader.accepted}")
+
+        good = (root / "nso" / "good.nso").read_bytes()
+        entry = loader.queue(len(good), 0, b"pid=219\n")
+        status, payload, _ = launch("/nso/good.nso")
+        check(
+            status == 200 and payload == {"path": "/nso/good.nso", "pid": 219},
+            f"launch success: {status} {payload}",
+        )
+        check(entry["done"].wait(2), "loader handled success launch")
+        check(bytes(entry["received"]) == good, "launch sends raw NSO bytes")
+
+        trailing = (root / "nso" / "trailing.nso").read_bytes()[:0x200]
+        entry = loader.queue(len(trailing), 0, b"pid=220\n")
+        status, payload, _ = launch("/nso/trailing.nso")
+        check(status == 200 and payload["pid"] == 220, f"trailing launch {status} {payload}")
+        check(
+            entry["done"].wait(2) and bytes(entry["received"]) == trailing,
+            "launch sends only header-declared bytes",
+        )
+
+        entry = loader.queue(len(good), 5, b"stage=sm step=3 rc=0x6359\n")
+        status, payload, _ = launch("/nso/good.nso")
+        check(
+            status == 502
+            and payload["error"]["code"] == "launch_failed"
+            and "stage=sm step=3 rc=0x6359" in payload["error"]["message"],
+            f"loader refusal: {status} {payload}",
+        )
+        check(entry["done"].wait(2), "loader handled refusal")
+
+        entry = loader.queue(len(good), 4, b"busy\n")
+        status, payload, _ = launch("/nso/good.nso")
+        check(
+            status == 409 and payload["error"]["code"] == "loader_busy",
+            f"loader busy: {status} {payload}",
+        )
+        check(entry["done"].wait(2), "loader handled busy")
+
+        entry = loader.queue(len(good), 0, b"pid=221\n", delay=0.4)
+        result = {}
+
+        def do_launch():
+            result["value"] = launch("/nso/good.nso")
+
+        worker = threading.Thread(target=do_launch)
+        worker.start()
+        check(entry["received_event"].wait(2), "loader received delayed launch")
+        started = time.time()
+        status, health, _ = json_request(port, "GET", "/api/health")
+        elapsed = time.time() - started
+        check(status == 200 and elapsed < 0.5, f"health during launch ({elapsed:.2f}s)")
+        status, payload, _ = json_request(
+            port, "GET", "/api/download?path=" + quote("/nso/hello.nso")
+        )
+        check(
+            status == 503 and payload["error"]["code"] == "busy",
+            "single transfer lock during launch",
+        )
+        worker.join(timeout=5)
+        check(
+            not worker.is_alive()
+            and result.get("value", (0,))[0] == 200
+            and result["value"][1]["pid"] == 221,
+            f"delayed launch result: {result.get('value')}",
+        )
+        check(entry["done"].wait(2), "loader handled delayed launch")
+    finally:
+        loader.stop()
+
+    status, payload, _ = json_request(
+        port, "POST", "/api/launch?path=" + quote("/nso/good.nso")
+    )
+    check(
+        status == 503 and payload["error"]["code"] == "loader_unavailable",
+        f"launch after loader stop: {status} {payload}",
+    )
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <host_server-binary>", file=sys.stderr)
@@ -441,6 +696,12 @@ def main():
     try:
         (root / "nso").mkdir()
         (root / "nso" / "hello.nso").write_bytes(b"hello-nso")
+        (root / "nso" / "notes.txt").write_bytes(b"line one\nline two\n")
+        (root / "nso" / "big.txt").write_bytes(b"0123456789abcdef" * 20000)
+        good_nso = build_nso(0x200)
+        (root / "nso" / "good.nso").write_bytes(good_nso)
+        (root / "nso" / "trailing.nso").write_bytes(good_nso + b"trailing")
+        (root / "nso" / "truncated.nso").write_bytes(good_nso[:0x180])
         (root / "main").write_bytes(b"loader")
         (root / "main.npdm").write_bytes(b"npdm")
         (root / "Nintendo" / "Contents").mkdir(parents=True)
@@ -452,9 +713,15 @@ def main():
         (root / ".webfile-manager" / "existing.txt").write_bytes(b"server only")
 
         port = free_port()
-        server = Server(binary, root, port)
+        launch_port = free_port()
+        while launch_port == port:
+            launch_port = free_port()
+        server = Server(
+            binary, root, port, {"WEBFILE_LAUNCH_PORT": str(launch_port)}
+        )
         try:
             run(root, port)
+            run_launches(root, port, launch_port)
         finally:
             server.stop()
     finally:
