@@ -47,7 +47,7 @@ h1 { font-size: 1.38rem; font-weight: 650; letter-spacing: -.035em; }
 .storage { width: 300px; font-size: .86rem; font-variant-numeric: tabular-nums; }
 .capacity { gap: 10px; }
 #meter { margin-top: 8px; height: 5px; background: #ffffff55; border-radius: 4px; }
-#used { height: 100%; background: white; border-radius: inherit; }
+#free-space { height: 100%; background: white; border-radius: inherit; }
 
 /* Keep long paths scrollable without pushing the actions off screen. */
 .toolbar { gap: 20px; padding-block: 30px 24px; }
@@ -70,8 +70,11 @@ h1 { font-size: 1.38rem; font-weight: 650; letter-spacing: -.035em; }
     outline-offset: -2px;
 }
 #path [aria-current] { color: var(--ink); font-size: 1.34rem; font-weight: 650; }
-#path .icon-sd { width: 26px; height: 26px; }
+#path .icon-sd, #path .icon-save { width: 26px; height: 26px; }
+#path .icon-home { width: 23px; height: 23px; }
 #path .icon-next { color: #9096a0; }
+#path .crumb-sep { width: 15px; height: 15px; flex: none; margin-inline: -2px; }
+.path-row > .badge { flex: none; }
 #path code {
     font: 500 .9rem/1.7 ui-monospace, monospace;
     color: #535b68;
@@ -109,6 +112,25 @@ h1 { font-size: 1.38rem; font-weight: 650; letter-spacing: -.035em; }
     color: #505763;
 }
 #truncated { margin-bottom: 12px; font-size: .88rem; color: var(--muted); }
+#drop-hint {
+    position: fixed;
+    inset: 16px;
+    z-index: 10;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    border: 3px dashed var(--red);
+    border-radius: 13px;
+    background: #fffffff0;
+    text-align: center;
+    font-size: 1.2rem;
+    overflow-wrap: anywhere;
+}
+#drop-hint .icon { width: 40px; height: 40px; color: var(--red); }
 #status, #progress {
     font-size: .9rem;
     margin-bottom: 16px;
@@ -138,6 +160,7 @@ th, td { padding: 0 14px; }
 :is(td, th):first-child { padding-left: 24px; }
 :is(td, th):last-child { padding-right: 20px; }
 th {
+    height: 47px;
     position: sticky;
     top: 0;
     z-index: 1;
@@ -192,11 +215,32 @@ tbody tr:last-child td:last-child { border-bottom-right-radius: 13px; }
 .badge .icon { width: 14px; height: 14px; }
 .actions .quiet + .quiet { margin-left: 6px; }
 table:has(.empty) thead { display: none; }
-.empty { height: 144px; text-align: center; }
+.empty { height: 144px; text-align: center; overflow-wrap: anywhere; }
+.empty.error { color: #b70012; }
 footer { gap: 12px; margin: 16px 2px 28px; color: var(--muted); font-size: .8rem; }
 #count { flex: none; font-weight: 550; }
 .hint { gap: 6px; }
 .hint .icon { width: 16px; height: 16px; }
+
+/* Save listings have no timestamps. The game and profile indexes contain only folders. */
+.save-volume :is(.modified, .created),
+.save-index .check { display: none; }
+.save-index .filename {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font: 500 .9rem/1.45 ui-monospace, monospace;
+}
+.save-volume #segments a { font: 550 1rem/34px ui-monospace, monospace; }
+
+/* Virtual root: storage locations shown as a regular listing. */
+#home { padding-block: 32px 0; }
+.home-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 14px; }
+.home-heading h2 { display: block; font-size: 1.35rem; font-weight: 650; letter-spacing: -.03em; }
+.volumes-table .size { width: 30%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.volumes-table .actions a { display: inline-flex; align-items: center; justify-content: center; width: 36px; min-height: 44px; color: #9096a0; }
+.volumes-table .actions a:hover { color: var(--red); }
+.volumes-table .badge { margin-left: 8px; }
+.volumes-table .empty { height: 144px; }
 
 /* Selection stays separate from the button that opens an entry. */
 .name-cell, .check, #selection, .destination, #folders button, .items li { display: flex; align-items: center; }
@@ -291,7 +335,7 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
 
 @media (hover: hover) {
     #path a:hover, .entry-name:hover .filename { color: #c60014; }
-    .controls button:enabled:hover, .square:hover { background: #eef0f4; }
+    .controls button:enabled:hover, .square:hover, .button:hover { background: #eef0f4; }
     .controls .primary:hover:enabled, .controls a.primary:hover { background: #c40010; }
     th button:hover .icon { opacity: 1; }
     tbody tr:hover td:not(.empty) { background: #f8f9fb; }
@@ -319,6 +363,7 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
     .storage { width: 275px; font-size: .8rem; }
     .toolbar { gap: 10px; padding-block: 20px; }
     .root:not([aria-current]) #root-label { display: none; }
+    .home-crumb span { display: none; }
     footer { flex-direction: column; align-items: flex-start; }
 }
 @media (max-width: 700px) {
@@ -332,7 +377,11 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
     .toolbar { flex-direction: column; align-items: stretch; gap: 12px; padding-block: 16px; }
     .path-row, #path, #segments { gap: 5px; }
     #path a, #path [aria-current] { font-size: 1.05rem; gap: 6px; }
-    #path .icon-sd { width: 22px; height: 22px; }
+    #path .icon-sd, #path .icon-save { width: 22px; height: 22px; }
+    #path .icon-home { width: 20px; height: 20px; }
+    #home { padding-block: 20px 0; }
+    .home-heading { margin-bottom: 12px; }
+    .volumes-table .size { width: auto; }
     .controls { gap: 7px; }
     .controls button, .button { min-height: 44px; padding-inline: 10px; gap: 6px; font-size: .86rem; }
     .toolbar .controls button:not(.square) { flex: auto; }
@@ -356,6 +405,15 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
     .check { position: absolute; left: 0; top: 0; height: 100%; margin: 0; }
     .entry-name > .icon { position: absolute; top: calc(50% - 12px); left: 43px; width: 24px; height: 24px; }
     .entry-name::after { content: ""; position: absolute; inset: 0 0 0 44px; }
+    .save-index .toolbar { flex-direction: row; align-items: center; gap: 6px; }
+    .save-index #path .home-crumb, .save-index .crumb-sep { display: none; }
+    .save-index tbody tr { padding-left: 46px; }
+    .save-index .empty { margin-left: -40px; }
+    .save-index .entry-name > .icon { left: 13px; }
+    .save-index .entry-name::after { left: 0; }
+    .save-index .filename { font-size: .82rem; }
+    .save-volume #segments a { font-size: .88rem; }
+    .save-index #segments a { font-size: .8rem; }
     .size, .modified { width: auto; font-size: .74rem; color: var(--muted); }
     .modified { overflow: hidden; text-overflow: ellipsis; }
     .modified::before { content: "·"; margin-inline: 5px; }
@@ -383,5 +441,5 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
     .actions a { display: none; }
     .controls button, .button { font-size: .8rem; padding-inline: 8px; }
     .controls .icon { width: 16px; }
-    .root:not([aria-current]) .icon-sd { display: none; }
+    .root:not([aria-current]) .icon-volume { display: none; }
 }

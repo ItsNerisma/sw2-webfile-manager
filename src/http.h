@@ -33,8 +33,7 @@ HttpParseResult httpParseRequest(const char* data, size_t length,
                                  HttpRequest* out, size_t* headerBytes);
 
 // Looks up key in the raw query string and percent-decodes its value into out.
-// Returns false on a malformed encoding or when the value does not fit. The
-// key is compared verbatim; keys used by this server are plain ASCII.
+// Rejects duplicate matches, encoded key names, malformed values and overflow.
 bool httpQueryGet(const char* query, const char* key, char* out, size_t cap,
                   bool* found);
 

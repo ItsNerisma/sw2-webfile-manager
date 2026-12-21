@@ -7,6 +7,9 @@
 
 #include <switch.h>
 #include <switch/services/bsd.h>
+#include <switch/services/nifm.h>
+
+#include "log.h"
 
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT 0x80
@@ -14,6 +17,7 @@
 
 typedef struct PlatFile {
     FsFile file;
+    FsFileSystem* save;
     bool writable;
     bool written;
 } PlatFile;
@@ -134,15 +138,91 @@ bool platSdInserted(bool* outInserted, uint32_t* outRaw) {
     return true;
 }
 
+struct PlatSaveReader {
+    FsSaveDataInfoReader reader;
+};
+
+PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+    g_lastRaw = 0;
+    const FsSaveDataFilter filter = {
+        .filter_by_save_data_type = true,
+        .save_data_rank = FsSaveDataRank_Primary,
+        .attr.save_data_type = FsSaveDataType_Account,
+    };
+    PlatSaveReader* reader = malloc(sizeof(*reader));
+    if (reader == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    const Result rc = fsOpenSaveDataInfoReaderWithFilter(
+        &reader->reader, FsSaveDataSpaceId_User, &filter);
+    if (R_FAILED(rc)) {
+        free(reader);
+        return fsStatus(rc);
+    }
+    *out = reader;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveReaderRead(PlatSaveReader* reader,
+                              PlatSaveInfo entries[PLAT_SAVE_BATCH], size_t* count) {
+    FsSaveDataInfo batch[PLAT_SAVE_BATCH];
+    s64 received = 0;
+    *count = 0;
+    const Result rc = fsSaveDataInfoReaderRead(&reader->reader, batch,
+                                               PLAT_SAVE_BATCH, &received);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    if (received < 0 || received > PLAT_SAVE_BATCH) {
+        return PLAT_INVALID;
+    }
+    for (s64 i = 0; i < received; i++) {
+        const FsSaveDataInfo* info = &batch[i];
+        entries[i] = (PlatSaveInfo){
+            .primaryUserAccount = info->save_data_space_id == FsSaveDataSpaceId_User &&
+                                  info->save_data_type == FsSaveDataType_Account &&
+                                  info->save_data_rank == FsSaveDataRank_Primary &&
+                                  info->system_save_data_id == 0,
+            .saveDataId = info->save_data_id,
+            .applicationId = info->application_id,
+            .uid = {info->uid.uid[0], info->uid.uid[1]},
+            .imageBytes = info->size,
+            .index = info->save_data_index,
+        };
+    }
+    *count = (size_t)received;
+    return PLAT_OK;
+}
+
+void platSaveReaderClose(PlatSaveReader* reader) {
+    fsSaveDataInfoReaderClose(&reader->reader);
+    free(reader);
+}
+
+// libounce sends FS_MAX_PATH bytes over IPC, even for a short path like "/".
+static bool copyFsPath(char out[FS_MAX_PATH], const char* path) {
+    if (path == NULL) {
+        return false;
+    }
+    const size_t length = strnlen(path, FS_MAX_PATH);
+    if (length == FS_MAX_PATH) {
+        return false;
+    }
+    memcpy(out, path, length);
+    memset(out + length, 0, FS_MAX_PATH - length);
+    return true;
+}
+
 PlatStatus platStat(const char* path, PlatStat* out) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL || out == NULL) {
+    char fsPath[FS_MAX_PATH];
+    if (out == NULL || !copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
     FsDirEntryType type;
-    Result rc = fsFsGetEntryType(&g_sd, path, &type);
+    Result rc = fsFsGetEntryType(&g_sd, fsPath, &type);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
@@ -152,7 +232,7 @@ PlatStatus platStat(const char* path, PlatStat* out) {
         return PLAT_OK;
     }
     FsFile file;
-    rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &file);
+    rc = fsFsOpenFile(&g_sd, fsPath, FsOpenMode_Read, &file);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
@@ -169,8 +249,9 @@ PlatStatus platStat(const char* path, PlatStat* out) {
 PlatFileTimes platFileTimes(const char* path) {
     PlatFileTimes times = {-1, -1, -1};
     FsTimeStampRaw raw = {0};
-    if (!g_sdOpen || path == NULL ||
-        R_FAILED(fsFsGetFileTimeStampRaw(&g_sd, path, &raw)) || !raw.is_valid) {
+    char fsPath[FS_MAX_PATH];
+    if (!g_sdOpen || !copyFsPath(fsPath, path) ||
+        R_FAILED(fsFsGetFileTimeStampRaw(&g_sd, fsPath, &raw)) || !raw.is_valid) {
         return times;
     }
     // The SD filesystem cannot represent 1970. Don't display unset fields as dates.
@@ -186,18 +267,14 @@ PlatFileTimes platFileTimes(const char* path) {
     return times;
 }
 
-PlatStatus platDirVisit(const char* path,
-                        bool (*visit)(const char* name, bool isDir,
-                                      int64_t size, void* context),
-                        void* context) {
-    if (requireSd() != PLAT_OK) {
-        return PLAT_UNAVAILABLE;
-    }
-    if (path == NULL || visit == NULL) {
+static PlatStatus visitDirectory(FsFileSystem* fs, const char* path,
+                                 PlatDirVisitor visit, void* context) {
+    char fsPath[FS_MAX_PATH];
+    if (visit == NULL || !copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
     FsDir dir;
-    Result rc = fsFsOpenDirectory(&g_sd, path,
+    Result rc = fsFsOpenDirectory(fs, fsPath,
                                   FsDirOpenMode_ReadDirs |
                                       FsDirOpenMode_ReadFiles,
                                   &dir);
@@ -237,15 +314,20 @@ PlatStatus platDirVisit(const char* path,
     return PLAT_OK;
 }
 
-PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
-    if (requireSd() != PLAT_OK) {
+PlatStatus platDirVisit(const char* path, PlatDirVisitor visit, void* context) {
+    if (!g_sdOpen) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL || out == NULL) {
+    return visitDirectory(&g_sd, path, visit, context);
+}
+
+static PlatStatus openRead(FsFileSystem* fs, const char* path, PlatFile** out) {
+    char fsPath[FS_MAX_PATH];
+    if (out == NULL || !copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
     FsFile file;
-    const Result rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &file);
+    const Result rc = fsFsOpenFile(fs, fsPath, FsOpenMode_Read, &file);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
@@ -255,26 +337,182 @@ PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
         return PLAT_IO_ERROR;
     }
     handle->file = file;
+    handle->save = NULL;
     handle->writable = false;
     handle->written = false;
     *out = handle;
     return PLAT_OK;
 }
 
-PlatStatus platFileOpenWrite(const char* path, int64_t size, PlatFile** out) {
-    if (requireSd() != PLAT_OK) {
+PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
+    if (!g_sdOpen) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL || out == NULL || size < 0) {
+    return openRead(&g_sd, path, out);
+}
+
+static PlatStatus openAccountSave(const PlatSaveInfo* info, bool writable,
+                                  FsFileSystem* fs) {
+    g_lastRaw = 0;
+    if (!info->primaryUserAccount || info->applicationId == 0 ||
+        (info->uid[0] == 0 && info->uid[1] == 0)) {
+        return PLAT_DENIED;
+    }
+    const FsSaveDataAttribute attr = {
+        .application_id = info->applicationId,
+        .uid.uid = {info->uid[0], info->uid[1]},
+        .save_data_type = FsSaveDataType_Account,
+        .save_data_rank = FsSaveDataRank_Primary,
+        .save_data_index = info->index,
+    };
+    return fsStatus(writable
+        ? fsOpenSaveDataFileSystem(fs, FsSaveDataSpaceId_User, &attr)
+        : fsOpenReadOnlySaveDataFileSystem(fs, FsSaveDataSpaceId_User, &attr));
+}
+
+struct PlatSaveSession {
+    FsFileSystem fs;
+};
+
+PlatStatus platSaveDirVisit(const PlatSaveInfo* info, const char* path,
+                            PlatDirVisitor visit, void* context) {
+    FsFileSystem fs;
+    PlatStatus status = openAccountSave(info, false, &fs);
+    if (status == PLAT_OK) {
+        status = visitDirectory(&fs, path, visit, context);
+        fsFsClose(&fs);
+    }
+    return status;
+}
+
+PlatStatus platSaveOpenRead(const PlatSaveInfo* info, const char* path,
+                            PlatFile** out, int64_t* size) {
+    FsFileSystem* fs = malloc(sizeof(*fs));
+    if (fs == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    PlatStatus status = openAccountSave(info, false, fs);
+    if (status != PLAT_OK) {
+        free(fs);
+        return status;
+    }
+    PlatFile* file = NULL;
+    status = openRead(fs, path, &file);
+    if (status != PLAT_OK) {
+        fsFsClose(fs);
+        free(fs);
+        return status;
+    }
+    file->save = fs;
+    s64 bytes = 0;
+    status = fsStatus(fsFileGetSize(&file->file, &bytes));
+    if (status != PLAT_OK || bytes < 0) {
+        platFileClose(file);
+        return status != PLAT_OK ? status : PLAT_IO_ERROR;
+    }
+    *size = bytes;
+    *out = file;
+    return PLAT_OK;
+}
+
+static PlatStatus statWithin(FsFileSystem* fs, const char* path, PlatStat* out) {
+    char fsPath[FS_MAX_PATH];
+    if (out == NULL || !copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
-    (void)fsFsDeleteFile(&g_sd, path);
-    Result rc = fsFsCreateFile(&g_sd, path, (s64)size, 0);
+    FsDirEntryType type;
+    Result rc = fsFsGetEntryType(fs, fsPath, &type);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    out->isDir = type == FsDirEntryType_Dir;
+    out->size = 0;
+    if (out->isDir) {
+        return PLAT_OK;
+    }
+    FsFile file;
+    rc = fsFsOpenFile(fs, fsPath, FsOpenMode_Read, &file);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    s64 size = 0;
+    rc = fsFileGetSize(&file, &size);
+    fsFileClose(&file);
+    if (R_FAILED(rc) || size < 0) {
+        return R_FAILED(rc) ? fsStatus(rc) : PLAT_IO_ERROR;
+    }
+    out->size = (int64_t)size;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveStat(const PlatSaveInfo* info, const char* path, PlatStat* out) {
+    FsFileSystem fs;
+    PlatStatus status = openAccountSave(info, false, &fs);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    status = statWithin(&fs, path, out);
+    fsFsClose(&fs);
+    return status;
+}
+
+PlatStatus platSaveSessionOpen(const PlatSaveInfo* info, PlatSaveSession** out) {
+    if (info == NULL || out == NULL) {
+        return PLAT_INVALID;
+    }
+    PlatSaveSession* session = malloc(sizeof(*session));
+    if (session == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    const PlatStatus status = openAccountSave(info, true, &session->fs);
+    if (status != PLAT_OK) {
+        free(session);
+        return status;
+    }
+    *out = session;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionStat(PlatSaveSession* session, const char* path,
+                               PlatStat* out) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    return statWithin(&session->fs, path, out);
+}
+
+PlatStatus platSaveSessionSpace(PlatSaveSession* session, int64_t* outFree) {
+    if (session == NULL || outFree == NULL) {
+        return PLAT_INVALID;
+    }
+    char root[FS_MAX_PATH];
+    if (!copyFsPath(root, "/")) {
+        return PLAT_INVALID;
+    }
+    s64 freeSpace = 0;
+    const Result rc = fsFsGetFreeSpace(&session->fs, root, &freeSpace);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    *outFree = (int64_t)freeSpace;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionCreateFile(PlatSaveSession* session, const char* path,
+                                     int64_t size, PlatFile** out) {
+    if (session == NULL || out == NULL || size < 0) {
+        return PLAT_INVALID;
+    }
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
+        return PLAT_INVALID;
+    }
+    Result rc = fsFsCreateFile(&session->fs, fsPath, (s64)size, 0);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
     FsFile file;
-    rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Write, &file);
+    rc = fsFsOpenFile(&session->fs, fsPath, FsOpenMode_Write, &file);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
@@ -284,6 +522,106 @@ PlatStatus platFileOpenWrite(const char* path, int64_t size, PlatFile** out) {
         return PLAT_IO_ERROR;
     }
     handle->file = file;
+    handle->save = NULL;
+    handle->writable = true;
+    handle->written = false;
+    *out = handle;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionMkdir(PlatSaveSession* session, const char* path) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
+        return PLAT_INVALID;
+    }
+    return fsStatus(fsFsCreateDirectory(&session->fs, fsPath));
+}
+
+PlatStatus platSaveSessionDelete(PlatSaveSession* session, const char* path) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
+        return PLAT_INVALID;
+    }
+    FsDirEntryType type;
+    Result rc = fsFsGetEntryType(&session->fs, fsPath, &type);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    rc = type == FsDirEntryType_Dir
+             ? fsFsDeleteDirectoryRecursively(&session->fs, fsPath)
+             : fsFsDeleteFile(&session->fs, fsPath);
+    return fsStatus(rc);
+}
+
+PlatStatus platSaveSessionRename(PlatSaveSession* session, const char* from,
+                                 const char* to) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char fsFrom[FS_MAX_PATH], fsTo[FS_MAX_PATH];
+    if (!copyFsPath(fsFrom, from) || !copyFsPath(fsTo, to)) {
+        return PLAT_INVALID;
+    }
+    FsDirEntryType type;
+    Result rc = fsFsGetEntryType(&session->fs, fsFrom, &type);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    rc = type == FsDirEntryType_Dir
+             ? fsFsRenameDirectory(&session->fs, fsFrom, fsTo)
+             : fsFsRenameFile(&session->fs, fsFrom, fsTo);
+    return fsStatus(rc);
+}
+
+PlatStatus platSaveSessionCommit(PlatSaveSession* session) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    const Result rc = fsFsCommit(&session->fs);
+    fsFsClose(&session->fs);
+    free(session);
+    return fsStatus(rc);
+}
+
+void platSaveSessionClose(PlatSaveSession* session) {
+    if (session == NULL) {
+        return;
+    }
+    fsFsClose(&session->fs);
+    free(session);
+}
+
+PlatStatus platFileOpenWrite(const char* path, int64_t size, PlatFile** out) {
+    if (requireSd() != PLAT_OK) {
+        return PLAT_UNAVAILABLE;
+    }
+    char fsPath[FS_MAX_PATH];
+    if (out == NULL || size < 0 || !copyFsPath(fsPath, path)) {
+        return PLAT_INVALID;
+    }
+    (void)fsFsDeleteFile(&g_sd, fsPath);
+    Result rc = fsFsCreateFile(&g_sd, fsPath, (s64)size, 0);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    FsFile file;
+    rc = fsFsOpenFile(&g_sd, fsPath, FsOpenMode_Write, &file);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    PlatFile* handle = malloc(sizeof(*handle));
+    if (handle == NULL) {
+        fsFileClose(&file);
+        return PLAT_IO_ERROR;
+    }
+    handle->file = file;
+    handle->save = NULL;
     handle->writable = true;
     handle->written = false;
     *out = handle;
@@ -308,7 +646,7 @@ PlatStatus platFileRead(PlatFile* file, int64_t offset, void* buffer,
 
 PlatStatus platFileWrite(PlatFile* file, int64_t offset, const void* buffer,
                          size_t length) {
-    if (file == NULL || (buffer == NULL && length != 0)) {
+    if (file == NULL || !file->writable || (buffer == NULL && length != 0)) {
         return PLAT_INVALID;
     }
     if (length == 0) {
@@ -332,6 +670,10 @@ PlatStatus platFileClose(PlatFile* file) {
         rc = fsFileFlush(&file->file);
     }
     fsFileClose(&file->file);
+    if (file->save != NULL) {
+        fsFsClose(file->save);
+        free(file->save);
+    }
     free(file);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
@@ -343,48 +685,52 @@ PlatStatus platMkdir(const char* path) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL) {
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
-    return fsStatus(fsFsCreateDirectory(&g_sd, path));
+    return fsStatus(fsFsCreateDirectory(&g_sd, fsPath));
 }
 
 PlatStatus platDeleteFile(const char* path) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL) {
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
-    return fsStatus(fsFsDeleteFile(&g_sd, path));
+    return fsStatus(fsFsDeleteFile(&g_sd, fsPath));
 }
 
 PlatStatus platDeleteDirRecursive(const char* path) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL) {
+    char fsPath[FS_MAX_PATH];
+    if (!copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
-    return fsStatus(fsFsDeleteDirectoryRecursively(&g_sd, path));
+    return fsStatus(fsFsDeleteDirectoryRecursively(&g_sd, fsPath));
 }
 
 PlatStatus platRename(const char* from, const char* to) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (from == NULL || to == NULL) {
+    char fsFrom[FS_MAX_PATH], fsTo[FS_MAX_PATH];
+    if (!copyFsPath(fsFrom, from) || !copyFsPath(fsTo, to)) {
         return PLAT_INVALID;
     }
     FsDirEntryType type;
-    Result rc = fsFsGetEntryType(&g_sd, from, &type);
+    Result rc = fsFsGetEntryType(&g_sd, fsFrom, &type);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
     if (type == FsDirEntryType_Dir) {
-        rc = fsFsRenameDirectory(&g_sd, from, to);
+        rc = fsFsRenameDirectory(&g_sd, fsFrom, fsTo);
     } else {
-        rc = fsFsRenameFile(&g_sd, from, to);
+        rc = fsFsRenameFile(&g_sd, fsFrom, fsTo);
     }
     return fsStatus(rc);
 }
@@ -393,22 +739,31 @@ PlatStatus platSpace(const char* path, int64_t* outFree, int64_t* outTotal) {
     if (requireSd() != PLAT_OK) {
         return PLAT_UNAVAILABLE;
     }
-    if (path == NULL || outFree == NULL || outTotal == NULL) {
+    char fsPath[FS_MAX_PATH];
+    if (outFree == NULL || outTotal == NULL || !copyFsPath(fsPath, path)) {
         return PLAT_INVALID;
     }
     s64 freeSpace = 0;
-    Result rc = fsFsGetFreeSpace(&g_sd, path, &freeSpace);
+    Result rc = fsFsGetFreeSpace(&g_sd, fsPath, &freeSpace);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
     s64 totalSpace = 0;
-    rc = fsFsGetTotalSpace(&g_sd, path, &totalSpace);
+    rc = fsFsGetTotalSpace(&g_sd, fsPath, &totalSpace);
     if (R_FAILED(rc)) {
         return fsStatus(rc);
     }
     *outFree = (int64_t)freeSpace;
     *outTotal = (int64_t)totalSpace;
     return PLAT_OK;
+}
+
+uint32_t platProcessId(void) {
+    u64 pid = 0;
+    if (R_FAILED(svcGetProcessId(&pid, CUR_PROCESS_HANDLE)) || pid > UINT32_MAX) {
+        return 0;
+    }
+    return (uint32_t)pid;
 }
 
 uint64_t platNowMs(void) {
@@ -419,8 +774,94 @@ void platSleepMs(uint32_t ms) {
     svcSleepThread((s64)ms * 1000000ll);
 }
 
+static bool g_nifmOpen;
+static bool g_requestOpen;
+static bool g_requestSubmitted;
+static NifmRequest g_netRequest;
+
+static void closeNetRequest(void) {
+    if (g_requestOpen) {
+        if (g_requestSubmitted) {
+            (void)nifmRequestCancel(&g_netRequest);
+        }
+        nifmRequestClose(&g_netRequest);
+        g_requestOpen = false;
+        g_requestSubmitted = false;
+    }
+}
+
+static void startNetWatch(void) {
+    // Regular titles use nifm:u; the loader's migration donor declares nifm:a.
+    Result rc = nifmInitialize(NifmServiceType_User);
+    if (R_FAILED(rc)) {
+        rc = nifmInitialize(NifmServiceType_Admin);
+    }
+    if (R_FAILED(rc)) {
+        logLine("webfile: nifm unavailable rc=0x%08x", (unsigned)rc);
+        return;
+    }
+    g_nifmOpen = true;
+    rc = nifmCreateRequest(&g_netRequest, true);
+    g_requestOpen = R_SUCCEEDED(rc);
+    logLine("webfile: nifm ready request_rc=0x%08x", (unsigned)rc);
+}
+
+static Result sampleNetEvent(PlatNetSample* sample) {
+    if (g_requestSubmitted) {
+        Result rc = eventWait(&g_netRequest.event_request_state, 0);
+        if (rc == KERNELRESULT(TimedOut)) {
+            return 0;
+        }
+        if (R_FAILED(rc)) {
+            return rc;
+        }
+        sample->stateChanged = true;
+        NifmRequestState state;
+        rc = nifmGetRequestState(&g_netRequest, &state);
+        if (R_FAILED(rc) || state != NifmRequestState_OnHold) {
+            return rc;
+        }
+        // OnHold may never signal the return. Rearm when an IP is readable.
+        g_requestSubmitted = false;
+    }
+    if (sample->address == 0) {
+        return 0;
+    }
+    const Result rc = nifmRequestSubmit(&g_netRequest);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    g_requestSubmitted = true;
+    // Consume the submit notification, not a blocking wait for connectivity.
+    const Result initial = eventWait(&g_netRequest.event_request_state, 0);
+    return initial == KERNELRESULT(TimedOut) ? 0 : initial;
+}
+
+bool platNetSample(PlatNetSample* out) {
+    if (!g_nifmOpen) {
+        return false;
+    }
+    *out = (PlatNetSample){0};
+    if (R_FAILED(nifmGetCurrentIpAddress(&out->address))) {
+        out->address = 0;
+    }
+    if (g_requestOpen) {
+        const Result rc = sampleNetEvent(out);
+        if (R_FAILED(rc)) {
+            logLine("webfile: nifm events unavailable rc=0x%08x", (unsigned)rc);
+            closeNetRequest();
+        }
+    }
+    // Creating the request alone does not arm it when we start offline.
+    out->watchingEvents = g_requestSubmitted;
+    return true;
+}
+
 bool platNetInit(uint32_t* outRaw) {
     const Result rc = bsdInitialize(&g_bsdConfig, 1u, 2u);
+    if (R_SUCCEEDED(rc)) {
+        startNetWatch();
+    }
     g_lastRaw = (uint32_t)rc;
     if (outRaw != NULL) {
         *outRaw = (uint32_t)rc;
@@ -429,6 +870,11 @@ bool platNetInit(uint32_t* outRaw) {
 }
 
 void platNetExit(void) {
+    closeNetRequest();
+    if (g_nifmOpen) {
+        nifmExit();
+        g_nifmOpen = false;
+    }
     bsdExit();
 }
 

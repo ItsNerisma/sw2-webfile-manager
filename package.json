@@ -1,0 +1,9 @@
+{
+  "name": "sw2-webfile-manager",
+  "private": true,
+  "scripts": {
+    "hotreload": "node tools/hotreload.mjs",
+    "test": "node --test tests/hotreload.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

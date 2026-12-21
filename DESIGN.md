@@ -1,12 +1,7 @@
 # sw2-webfile-manager: V1 architecture and design
 
 This document describes the V1 design agreed before implementation. The
-functional contract stays in [SPECIFICATIONS.md](SPECIFICATIONS.md). An SD-only
-MVP now exists (embedded UI, HTTP server on 7777, listing, single-file download,
-staged upload, folder creation, rename, delete, health endpoint); it follows
-this design for the SD volume but does not yet implement ZIP downloads, upload
-resume, the read-only internal `USER` volume or the virtual `saves` volume. See
-[README.md](README.md) for exact status and limits.
+functional contract stays in [SPECIFICATIONS.md](SPECIFICATIONS.md). The explorer has a virtual root for the SD card and game saves. See [README.md](README.md) for exact status and limits.
 
 Delivery is staged. The first implementation covers the **SD card volume, a
 read-only view of the internal USER partition, and the virtual game-saves
@@ -108,7 +103,8 @@ No console interaction was performed while writing this design.
 - Keep the SD card ordinary homebrew files editable. Reserve the protected
   names, the `Nintendo` read-only view and one opaque staging directory.
 - The initial build registers the SD card volume, a read-only `internal`
-  volume for the whole USER partition, and a dedicated virtual `saves` volume.
+  volume for the whole USER partition, and a dedicated virtual `save` volume
+  with writable entries inside each save.
   It opens no other internal partition, raw storage, content storage or RomFS
   mount, and no dedicated internal Album view.
 - The `internal` provider opens only `FsBisPartitionId_User` (30). It exposes
@@ -116,12 +112,12 @@ No console interaction was performed while writing this design.
   upload, rename, deletion and copy destination on `internal` is refused at the
   volume capability boundary before any filesystem write call. It holds the
   only `FsFileSystem` handle for USER and never lends it to another provider.
-- The `saves` provider exposes Account game saves only, in `User` and (after
+- The `save` provider exposes Account game saves only, in `User` and (after
   qualification) `SdUser`. Allow export and write as soon as the read-write open
   succeeds and ownership checks pass. Replacement must use a temporary file and
   a required commit; a failed commit is a failed operation. System, BCAT, device,
   cache and temporary saves stay excluded. Writes to game save contents go
-  through `saves`, never through raw `internal:/save`. A dedicated read-only
+  through `save`, never through raw `internal:/save`. A dedicated read-only
   Album view is deferred and added only if G6 succeeds.
 - Embed all HTML, CSS, JavaScript and icons in the NSO. The UI must not depend
   on HTTPS-only browser APIs.
@@ -255,7 +251,9 @@ read-only `Album` view still has to be reviewed for Switch 2 NAX1 containers;
 until then the UI marks it read-only and does not offer a misleading raw
 download.
 
-### Virtual saves volume (`saves`)
+### Virtual saves volume (`save`)
+
+The browser builds its virtual root from `GET /api/volumes`. The `save` volume supports listing, preview, single-file download and edits to entries inside a save (upload, folder creation, rename, move within the same save, delete). The diagnostic and explorer share the filtered metadata reader for primary Account saves in User space. Host tests cover the write path; the console write/commit path still needs G5 verification with disposable data.
 
 - The root lists `Account` saves grouped as `/title-id/profile-id/`. The title
   ID and profile UID identify the game and user; friendly names are added only
@@ -277,26 +275,15 @@ download.
   `fsFsCommit`; the operation is successful only after the commit returns
   success. Closing a save never commits implicitly.
 - The save container itself cannot be deleted, renamed or recreated. Only files
-  and folders inside a writable save participate in ordinary explorer actions;
-  the standalone new-folder action remains restricted to writable SD locations.
-- Uploads to a save are first staged in the opaque SD staging directory. The
-  final copy into the save is a short exclusive operation using temp, swap and
-  commit. If no safe staging volume is available, writes to saves are refused
-  while browsing and export remain available.
+  and folders inside a writable save participate in ordinary explorer actions,
+  including new folder, rename, move within the same save and delete.
+- For a single-file replacement, stream the request into a temporary file inside the verified save, without an SD copy. Keep the original until the entire declared body has arrived and the temporary file has been flushed and closed. Refuse replacement if the save lacks space for the temporary copy or the save cannot be opened read-write. Never fall back to truncating the original.
+- Direct upload keeps the save mounted exclusively for the transfer. Bound the transfer time and close the file, delete the temporary entry and release the mount on cancellation, timeout or error. Do not commit an incomplete transfer. Host tests cover interruption; quota exhaustion, commit failure and power loss still need testing on a disposable save on console, then reopening it to check the original and look for temporary entries.
 - **Save management flow.** Save management uses the ordinary explorer, without
   a separate restore wizard. Selecting a save folder and choosing download
   produces one ZIP of its files with the normal streaming ZIP64 writer; the
   save stays mounted read-only only while that download runs, and the UI warns
-  that the game cannot mount it until the transfer ends. Restoring files uses
-  the normal upload plan: the user selects the files, chooses the target game
-  and profile folder, resolves Replace/Keep both/Skip, and the server stages all
-  files on SD before touching the save. Finalization opens the save once in
-  read-write mode, verifies ownership and type, copies every staged file into
-  temporary entries inside the save with backups of replaced files, then issues
-  one `fsFsCommit` for the batch. Success is reported only after the commit
-  succeeds; a failure reports the affected entries and the state reached. A
-  multi-file restore therefore either reaches one committed state or reports a
-  failed commit instead of claiming partial success.
+  that the game cannot mount it until the transfer ends. A single-file upload replaces an existing file in the selected game and profile. Multi-file restore requires a separate batch transfer that validates all files before one commit. Independent HTTP uploads cannot guarantee a consistent multi-file restore.
 
 ### Internal USER volume (`internal`, read-only)
 
@@ -417,7 +404,7 @@ implemented; the frontend and host integration tests use the same contract.
 
 ### Safe replacement and recovery
 
-Replacing an existing destination uses a journal in the staging directory:
+Replacing an existing SD destination uses a journal in the staging directory:
 
 1. stage and verify the new file completely;
 2. record the transaction (`target`, `temp`, `backup`) and persist the journal;
@@ -431,10 +418,7 @@ backup; a swapped transaction removes the backup. Whether rename-over-existing
 is atomic is measured in G4; the journal does not assume it. A failure is
 reported with the state actually recovered, not as batch success.
 
-For writable saves, finalization copies from SD staging into a temporary entry
-inside the mounted save, swaps, calls `fsFsCommit`, and only then reports
-success. A failed commit fails the operation and leaves a recoverable state for
-the next mount; this flow remains gated by G5.
+For writable saves, swap the completed temporary file into place inside the mounted save and call `fsFsCommit` before reporting success. On commit failure, report the error and treat the persisted state as unknown until verified on remount. The SD recovery journal does not apply to saves.
 
 ### Copy, delete and conflicts
 

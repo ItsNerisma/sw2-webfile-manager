@@ -280,7 +280,19 @@ bool policyCanViewText(const char* path) {
         return false;
     }
     const char* name = policyBaseName(path);
-    return hasExtension(name, ".txt") || hasExtension(name, ".log");
+    if (name[0] == '\0' || (name == path + 1 && policyIsProtectedRootName(name))) {
+        return false;
+    }
+    static const char* const binaries[] = {
+        ".bin", ".nso", ".nro", ".npdm", ".kip", ".elf", ".o", ".a",
+        ".so", ".dll", ".exe", ".wasm",
+    };
+    for (size_t i = 0; i < sizeof(binaries) / sizeof(binaries[0]); i++) {
+        if (hasExtension(name, binaries[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool policyCanLaunchNso(const char* path) {

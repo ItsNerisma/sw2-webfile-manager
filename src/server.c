@@ -6,20 +6,26 @@
 
 #include "assets.h"
 #include "http.h"
+#include "log.h"
 #include "platform.h"
 #include "policy.h"
+#include "saves.h"
 
 #define SERVER_VERSION "0.1.0"
 
 #define MAX_CONNECTIONS 8
 #define READ_TIMEOUT_MS 10000ull
 #define TRANSFER_TIMEOUT_MS 30000ull
+#define SAVE_MOUNT_TIMEOUT_MS 300000ull
 #define IO_BUFFER_BYTES (64u * 1024u)
 #define UPLOAD_RESERVE_BYTES (64ll * 1024ll * 1024ll)
 #define SD_OPEN_RETRY_MS 2000ull
-#define LISTEN_RETRY_MS 2000ull
+#define LISTEN_RETRY_MS 500ull
 #define NET_INIT_RETRY_MS 5000ull
+#define NET_SAMPLE_MS 1000ull
+#define LONG_POLL_MS 3000ull
 #define LISTENER_REFRESH_MS 30000ull
+#define UNWATCHED_REFRESH_MS 5000ull
 #define PORT_FALLBACK_COUNT 4u
 #define LIST_MAX_ENTRIES 512u
 #define TEXT_PREVIEW_MAX_BYTES (256u * 1024u)
@@ -52,6 +58,7 @@ typedef struct {
     ConnState state;
     int fd;
     uint64_t lastActivityMs;
+    uint64_t saveDeadlineMs;
     uint8_t headerBuffer[HTTP_MAX_HEADER_BYTES];
     size_t headerLength;
     HttpRequest request;
@@ -67,6 +74,8 @@ typedef struct {
     bool uploadOverwrite;
     bool uploadTargetExisted;
     bool uploadInProgress;
+    bool uploadIsSave;
+    SaveUpload* saveUpload;
     char uploadPath[POLICY_PATH_MAX];
     int launcherFd;
     PlatFile* launchFile;
@@ -88,13 +97,17 @@ typedef struct {
 
 typedef struct {
     const char* dir;
+    bool save;
     ListEntry* items;
     size_t count;
     bool truncated;
 } ListCollector;
 
 static Connection g_connections[MAX_CONNECTIONS];
-static _Alignas(4096) uint8_t g_ioBuffer[IO_BUFFER_BYTES];
+// A preview must pass validation before we send HTTP 200. Only one transfer
+// owns this buffer, so keep the entire preview here instead of reading it twice.
+_Static_assert(TEXT_PREVIEW_MAX_BYTES >= IO_BUFFER_BYTES, "Transfer buffer too small");
+static _Alignas(4096) uint8_t g_ioBuffer[TEXT_PREVIEW_MAX_BYTES];
 
 static int g_listener = -1;
 static int g_transferConn = -1;
@@ -109,6 +122,8 @@ static uint64_t g_lastNetAttemptMs = 0;
 static bool g_listenAttempted = false;
 static uint64_t g_lastListenAttemptMs = 0;
 static uint64_t g_listenerOpenedMs = 0;
+static const char* g_networkWatch = "off";
+static uint32_t g_networkRefreshes = 0;
 static int g_listenErrno = 0;
 static uint32_t g_listenFailures = 0;
 static uint32_t g_sdOpenRc = 0;
@@ -118,6 +133,11 @@ static bool g_stagingRecovered = false;
 static uint64_t g_bootMs = 0;
 static uint64_t g_requests = 0;
 static bool g_smProxyActive = false;
+static uint32_t g_loggedSdOpenRc = 0xffffffffu;
+static uint32_t g_loggedNetInitRc = 0xffffffffu;
+static bool g_netReadyLogged = false;
+static int g_loggedListenErrno = 0;
+static uint16_t g_loggedListenPort = 0;
 static uint32_t g_smStage = 0;
 static uint32_t g_smResult = 0;
 static bool g_smHasFs = false;
@@ -370,10 +390,16 @@ static void uploadCleanup(Connection* connection) {
         (void)platFileClose(connection->file);
         connection->file = NULL;
     }
-    if (connection->uploadInProgress) {
-        (void)platDeleteFile(STAGING_TEMP);
-        connection->uploadInProgress = false;
+    if (connection->saveUpload != NULL) {
+        saveUploadAbort(connection->saveUpload);
+        connection->saveUpload = NULL;
     }
+    if (connection->uploadInProgress && !connection->uploadIsSave) {
+        (void)platDeleteFile(STAGING_TEMP);
+    }
+    connection->uploadInProgress = false;
+    connection->uploadIsSave = false;
+    connection->saveDeadlineMs = 0;
     if (g_transferConn == connIndex(connection)) {
         g_transferConn = -1;
     }
@@ -409,7 +435,14 @@ static bool sdEnsureOpen(void) {
     const bool opened = platSdOpen(&raw);
     g_sdOpenRc = opened ? 0 : raw;
     if (opened) {
+        if (g_loggedSdOpenRc != 0) {
+            g_loggedSdOpenRc = 0;
+            logLine("webfile: sd opened");
+        }
         recoverStaging();
+    } else if (raw != g_loggedSdOpenRc) {
+        g_loggedSdOpenRc = raw;
+        logLine("webfile: sd open failed rc=0x%08x", (unsigned)raw);
     }
     return opened;
 }
@@ -420,14 +453,20 @@ static void connectionReset(Connection* connection) {
     }
     launchRelease(connection);
     const int index = connIndex(connection);
+    if (connection->saveUpload != NULL) {
+        saveUploadAbort(connection->saveUpload);
+        connection->saveUpload = NULL;
+    }
     if (connection->file != NULL) {
         (void)platFileClose(connection->file);
         connection->file = NULL;
     }
-    if (connection->uploadInProgress) {
+    if (connection->uploadInProgress && !connection->uploadIsSave) {
         (void)platDeleteFile(STAGING_TEMP);
-        connection->uploadInProgress = false;
     }
+    connection->uploadInProgress = false;
+    connection->uploadIsSave = false;
+    connection->saveDeadlineMs = 0;
     if (g_transferConn == index) {
         g_transferConn = -1;
     }
@@ -489,15 +528,17 @@ static void handleHealth(Connection* connection) {
         "{\"status\":\"ok\",\"version\":\"%s\",\"uptimeMs\":%llu,"
         "\"requests\":%llu,\"fsInitResult\":\"0x%x\","
         "\"bsdInitResult\":\"0x%x\",\"netReady\":%s,\"listener\":%s,"
-        "\"port\":%u,\"listenErrno\":%d,\"listenFailures\":%u,"
+        "\"networkWatch\":\"%s\",\"networkRefreshes\":%u,"
+        "\"port\":%u,\"pid\":%u,\"listenErrno\":%d,\"listenFailures\":%u,"
         "\"sdOpen\":%s,\"sdOpenResult\":\"0x%x\","
         "\"stagingRecovered\":%s,\"smProxy\":%s,\"smStage\":%u,"
         "\"smResult\":\"0x%x\",\"smHasFs\":%s,\"smHasFsProcess\":%s}",
         SERVER_VERSION, (unsigned long long)uptimeMs,
         (unsigned long long)g_requests, (unsigned)g_fsInitRc,
         (unsigned)g_netInitRc, jsonBool(g_netReady),
-        jsonBool(g_listener >= 0), (unsigned)g_port, g_listenErrno,
-        (unsigned)g_listenFailures, jsonBool(platSdIsOpen()),
+        jsonBool(g_listener >= 0), g_networkWatch, (unsigned)g_networkRefreshes,
+        (unsigned)g_port, (unsigned)platProcessId(),
+        g_listenErrno, (unsigned)g_listenFailures, jsonBool(platSdIsOpen()),
         (unsigned)g_sdOpenRc, jsonBool(g_stagingRecovered),
         jsonBool(g_smProxyActive), (unsigned)g_smStage,
         (unsigned)g_smResult, jsonBool(g_smHasFs),
@@ -505,6 +546,52 @@ static void handleHealth(Connection* connection) {
     if (!ok) {
         httpBufFree(&body);
         connectionReset(connection);
+        return;
+    }
+    sendJsonBody(connection, 200, &body);
+}
+
+static void appendSaveInfo(const PlatSaveInfo* info, unsigned index, void* context) {
+    httpBufAppendFormat(
+        context, "%s{\"applicationId\":\"%016llx\",\"saveDataId\":\"%016llx\","
+        "\"uid\":[\"%016llx\",\"%016llx\"],\"index\":%u,\"imageBytes\":%llu}",
+        index == 0 ? "" : ",", (unsigned long long)info->applicationId,
+        (unsigned long long)info->saveDataId, (unsigned long long)info->uid[0],
+        (unsigned long long)info->uid[1], (unsigned)info->index,
+        (unsigned long long)info->imageBytes);
+}
+
+static void handleSaveDiagnostic(Connection* connection) {
+    if (g_fsInitRc != 0) {
+        sendErrorJsonRaw(connection, 503, "fs_unavailable",
+                         "Filesystem initialization failed.", g_fsInitRc);
+        return;
+    }
+    HttpBuffer body;
+    httpBufInit(&body);
+    httpBufAppendString(&body, "{\"space\":\"User\",\"type\":\"Account\","
+                               "\"rank\":\"Primary\",\"entries\":[");
+    SaveScan scan;
+    PlatStatus status = saveEnumerate(64, appendSaveInfo, &body, &scan);
+    if (status == PLAT_UNAVAILABLE || status == PLAT_INVALID) {
+        httpBufFree(&body);
+        sendError(connection, 500, "save_reader_failed", "Cannot read save metadata.");
+        return;
+    }
+    bool ok = httpBufAppendFormat(&body, "],\"openResult\":\"0x%x\",\"readResult\":",
+                                  (unsigned)scan.openResult);
+    if (scan.openResult == 0) {
+        ok = ok && httpBufAppendFormat(&body, "\"0x%x\"", (unsigned)scan.readResult);
+    } else {
+        ok = ok && httpBufAppendString(&body, "null");
+    }
+    ok = ok && httpBufAppendFormat(
+        &body, ",\"count\":%u,\"scanned\":%u,\"truncated\":%s,\"complete\":%s}",
+        scan.count, scan.scanned, jsonBool(scan.truncated),
+        jsonBool(status == PLAT_OK && !scan.truncated));
+    if (!ok) {
+        httpBufFree(&body);
+        sendError(connection, 500, "out_of_memory", "Cannot build save diagnostic.");
         return;
     }
     sendJsonBody(connection, 200, &body);
@@ -559,7 +646,9 @@ static void handleVolumes(Connection* connection) {
                                  (unsigned)insertedRaw);
     }
     if (ok) {
-        ok = httpBufAppendString(&body, "}]}");
+        ok = httpBufAppendFormat(&body,
+            "},{\"id\":\"save\",\"label\":\"Game saves\",\"state\":\"%s\",\"writable\":true}]}",
+            g_fsInitRc == 0 ? "ready" : "unavailable");
     }
     if (!ok) {
         httpBufFree(&body);
@@ -582,8 +671,16 @@ static bool collectEntry(const char* name, bool isDir, int64_t size,
     if (!policyJoin(collector->dir, name, child, sizeof(child))) {
         return true;
     }
-    if (policyIsHidden(child)) {
+    if (!collector->save && policyIsHidden(child)) {
         return true;
+    }
+    if (collector->save && isDir && strchr(collector->dir + 1, '/') == NULL) {
+        // Several profiles may contribute the same virtual game folder.
+        for (size_t i = 0; i < collector->count; i++) {
+            if (strcmp(collector->items[i].name, name) == 0) {
+                return true;
+            }
+        }
     }
     if (collector->count >= LIST_MAX_ENTRIES) {
         collector->truncated = true;
@@ -638,8 +735,24 @@ static bool appendTimestamp(HttpBuffer* body, const char* field, int64_t seconds
     return httpBufAppendFormat(body, ",\"%s\":%lld", field, (long long)seconds);
 }
 
-static void handleList(Connection* connection) {
-    if (!sdEnsureOpen()) {
+static void sendSaveError(Connection* connection, PlatStatus status) {
+    if (status == PLAT_NOT_FOUND) {
+        sendError(connection, 404, "not_found", "Save or entry not found.");
+    } else if (status == PLAT_IS_DIR) {
+        sendError(connection, 400, "is_directory", "Path is a directory.");
+    } else if (status == PLAT_NOT_DIR) {
+        sendError(connection, 400, "not_directory", "Path is not a directory.");
+    } else if (status == PLAT_UNAVAILABLE || status == PLAT_INVALID) {
+        sendError(connection, statusForPlat(status), "save_unavailable",
+                  "Cannot read this save entry.");
+    } else {
+        sendErrorJsonRaw(connection, statusForPlat(status), "save_open_failed",
+                         "Cannot read this save. Close the game and retry.", platLastRaw());
+    }
+}
+
+static void handleList(Connection* connection, bool save) {
+    if (!save && !sdEnsureOpen()) {
         sendErrorJsonRaw(connection, 503, "sd_unavailable",
                          "The SD card is not available.", g_sdOpenRc);
         return;
@@ -650,25 +763,25 @@ static void handleList(Connection* connection) {
                   "Missing or invalid path.");
         return;
     }
-    if (policyIsHidden(path)) {
-        sendError(connection, 404, "not_found", "No such directory.");
-        return;
-    }
-    PlatStat stat;
-    PlatStatus status = platStat(path, &stat);
-    if (status != PLAT_OK) {
+    if (!save) {
+        if (policyIsHidden(path)) {
+            sendError(connection, 404, "not_found", "No such directory.");
+            return;
+        }
+        PlatStat stat;
+        PlatStatus status = platStat(path, &stat);
         if (status == PLAT_NOT_FOUND) {
             sendError(connection, 404, "not_found", "No such directory.");
-        } else {
-            sendPlatError(connection, status, "list_failed",
-                          "Cannot open the directory.");
+            return;
         }
-        return;
-    }
-    if (!stat.isDir) {
-        sendError(connection, 400, "not_directory",
-                  "Path is not a directory.");
-        return;
+        if (status != PLAT_OK) {
+            sendPlatError(connection, status, "list_failed", "Cannot open the directory.");
+            return;
+        }
+        if (!stat.isDir) {
+            sendError(connection, 400, "not_directory", "Path is not a directory.");
+            return;
+        }
     }
 
     ListEntry* items =
@@ -682,23 +795,30 @@ static void handleList(Connection* connection) {
     memset(&collector, 0, sizeof(collector));
     collector.dir = path;
     collector.items = items;
-    status = platDirVisit(path, collectEntry, &collector);
+    collector.save = save;
+    bool scanTruncated = false;
+    PlatStatus status = save ? saveList(path, collectEntry, &collector, &scanTruncated)
+                             : platDirVisit(path, collectEntry, &collector);
     if (status != PLAT_OK) {
         free(items);
-        sendPlatError(connection, status, "list_failed",
-                      "Cannot read the directory.");
+        if (save) {
+            sendSaveError(connection, status);
+        } else {
+            sendPlatError(connection, status, "list_failed", "Cannot read the directory.");
+        }
         return;
     }
     qsort(items, collector.count, sizeof(ListEntry), compareListEntries);
 
     HttpBuffer body;
     httpBufInit(&body);
+    const bool canCreate = save ? saveCanCreateIn(path) : policyCanCreateIn(path);
+    const bool canWrite = save ? saveCanWritePath(path) : policyCanWrite(path);
     bool ok =
-        httpBufAppendString(&body, "{\"volumeId\":\"sd\",\"path\":") &&
+        httpBufAppendFormat(&body, "{\"volumeId\":\"%s\",\"path\":", save ? "save" : "sd") &&
         httpBufAppendJsonString(&body, path) &&
         httpBufAppendFormat(&body, ",\"canCreate\":%s,\"canWrite\":%s,",
-                            jsonBool(policyCanCreateIn(path)),
-                            jsonBool(policyCanWrite(path))) &&
+                            jsonBool(canCreate), jsonBool(canWrite)) &&
         httpBufAppendString(&body, "\"entries\":[");
     bool firstEntry = true;
     for (size_t i = 0; ok && i < collector.count; i++) {
@@ -707,18 +827,18 @@ static void handleList(Connection* connection) {
         if (!policyJoin(path, entry->name, child, sizeof(child))) {
             continue;
         }
-        const bool canWrite = policyCanWrite(child);
+        const bool entryCanWrite =
+            save ? saveCanWritePath(child) : policyCanWrite(child);
         const bool canDownload =
-            !entry->isDir && policyCanDownload(child);
-        const bool canView =
-            !entry->isDir && policyCanViewText(child);
-        const bool canLaunch =
-            !entry->isDir && policyCanLaunchNso(child);
+            !entry->isDir && (save ? saveCanDownload(child) : policyCanDownload(child));
+        const bool canView = canDownload && policyCanViewText(child);
+        const bool canLaunch = !save && !entry->isDir && policyCanLaunchNso(child);
         if (!firstEntry) {
             ok = httpBufAppendString(&body, ",");
         }
         if (ok) {
-            const PlatFileTimes times = platFileTimes(child);
+            const PlatFileTimes times = save ? (PlatFileTimes){-1, -1, -1}
+                                             : platFileTimes(child);
             ok = httpBufAppendString(&body, "{\"name\":") &&
                  httpBufAppendJsonString(&body, entry->name) &&
                  httpBufAppendFormat(
@@ -727,7 +847,7 @@ static void handleList(Connection* connection) {
                      "\"canDownload\":%s,\"canView\":%s,\"canLaunch\":%s",
                      entry->isDir ? "dir" : "file",
                      (long long)(entry->isDir ? 0 : entry->size),
-                     jsonBool(canWrite), jsonBool(canDownload),
+                     jsonBool(entryCanWrite), jsonBool(canDownload),
                      jsonBool(canView), jsonBool(canLaunch)) &&
                  appendTimestamp(&body, "created", times.created) &&
                  appendTimestamp(&body, "modified", times.modified) &&
@@ -739,7 +859,7 @@ static void handleList(Connection* connection) {
     free(items);
     if (ok) {
         ok = httpBufAppendFormat(&body, "],\"truncated\":%s}",
-                                 jsonBool(collector.truncated));
+                                 jsonBool(collector.truncated || scanTruncated));
     }
     if (!ok) {
         httpBufFree(&body);
@@ -765,56 +885,71 @@ static void sanitizeAsciiFilename(const char* name, char* out,
     out[written] = '\0';
 }
 
-static void handleDownload(Connection* connection) {
-    if (!sdEnsureOpen()) {
-        sendErrorJsonRaw(connection, 503, "sd_unavailable",
-                         "The SD card is not available.", g_sdOpenRc);
-        return;
-    }
+static void sendText(Connection* connection, PlatFile* file, int64_t size);
+
+static void handleFileRead(Connection* connection, bool save, bool preview) {
     char path[POLICY_PATH_MAX];
     if (!requirePathParam(&connection->request, path, sizeof(path))) {
-        sendError(connection, 400, "invalid_path",
-                  "Missing or invalid path.");
+        sendError(connection, 400, "invalid_path", "Missing or invalid path.");
         return;
     }
-    if (policyIsHidden(path)) {
+    if (!save && policyIsHidden(path)) {
         sendError(connection, 404, "not_found", "No such file.");
         return;
     }
-    if (!policyCanDownload(path)) {
-        sendError(connection, 403, "download_forbidden",
-                  "This location is browse-only.");
+    if (preview && !policyCanViewText(path)) {
+        sendError(connection, 403, "read_forbidden",
+                  "Text preview is not available for this file.");
         return;
     }
-    PlatStat stat;
-    PlatStatus status = platStat(path, &stat);
-    if (status != PLAT_OK) {
-        if (status == PLAT_NOT_FOUND) {
-            sendError(connection, 404, "not_found", "No such file.");
-        } else {
-            sendPlatError(connection, status, "download_failed",
-                          "Cannot open the file.");
-        }
-        return;
-    }
-    if (stat.isDir) {
-        sendError(connection, 400, "is_directory",
-                  "Folder downloads are not available in this build.");
+    if (!save && !policyCanDownload(path)) {
+        sendError(connection, 403, "download_forbidden", "This location is browse-only.");
         return;
     }
     if (g_transferConn != -1) {
-        sendError(connection, 503, "busy",
-                  "Another transfer is already in progress.");
+        sendError(connection, 503, "busy", "Another transfer is already in progress.");
         return;
     }
     PlatFile* file = NULL;
-    status = platFileOpenRead(path, &file);
-    if (status != PLAT_OK) {
-        sendPlatError(connection, status, "download_failed",
-                      "Cannot open the file.");
+    int64_t size = 0;
+    if (save) {
+        PlatStatus status = saveOpenRead(path, &file, &size);
+        if (status != PLAT_OK) {
+            sendSaveError(connection, status);
+            return;
+        }
+        // A slow client must not keep an exclusive save mount indefinitely.
+        connection->saveDeadlineMs = platNowMs() + SAVE_MOUNT_TIMEOUT_MS;
+    } else {
+        if (!sdEnsureOpen()) {
+            sendErrorJsonRaw(connection, 503, "sd_unavailable",
+                             "The SD card is not available.", g_sdOpenRc);
+            return;
+        }
+        PlatStat stat;
+        PlatStatus status = platStat(path, &stat);
+        if (status == PLAT_OK && stat.isDir) {
+            sendError(connection, 400, "is_directory", "Path is a directory.");
+            return;
+        }
+        if (status == PLAT_OK) {
+            size = stat.size;
+            status = platFileOpenRead(path, &file);
+        }
+        if (status == PLAT_NOT_FOUND) {
+            sendError(connection, 404, "not_found", "No such file.");
+            return;
+        }
+        if (status != PLAT_OK) {
+            sendPlatError(connection, status, preview ? "read_failed" : "download_failed",
+                          "Cannot open the file.");
+            return;
+        }
+    }
+    if (preview) {
+        sendText(connection, file, size);
         return;
     }
-
     const char* base = policyBaseName(path);
     char encoded[POLICY_PATH_MAX * 3u];
     if (!httpUrlEncode(base, encoded, sizeof(encoded))) {
@@ -839,7 +974,7 @@ static void handleDownload(Connection* connection) {
         "Cache-Control: no-store\r\n"
         "X-Content-Type-Options: nosniff\r\n"
         "\r\n",
-        (long long)stat.size, ascii, encoded);
+        (long long)size, ascii, encoded);
     if (!ok) {
         httpBufFree(&headers);
         (void)platFileClose(file);
@@ -850,71 +985,73 @@ static void handleDownload(Connection* connection) {
 
     g_transferConn = connIndex(connection);
     connection->file = file;
-    connection->fileSize = stat.size;
+    connection->fileSize = size;
     connection->fileOffset = 0;
     connection->chunkLength = 0;
     connection->chunkSent = 0;
     sendResponse(connection, &headers);
 }
 
-static void handleText(Connection* connection) {
-    if (!sdEnsureOpen()) {
-        sendErrorJsonRaw(connection, 503, "sd_unavailable",
-                         "The SD card is not available.", g_sdOpenRc);
-        return;
-    }
-    char path[POLICY_PATH_MAX];
-    if (!requirePathParam(&connection->request, path, sizeof(path))) {
-        sendError(connection, 400, "invalid_path",
-                  "Missing or invalid path.");
-        return;
-    }
-    if (policyIsHidden(path)) {
-        sendError(connection, 404, "not_found", "No such file.");
-        return;
-    }
-    if (!policyCanViewText(path)) {
-        sendError(connection, 403, "read_forbidden",
-                  "Only readable .txt and .log files can be viewed.");
-        return;
-    }
-    PlatStat stat;
-    PlatStatus status = platStat(path, &stat);
-    if (status != PLAT_OK) {
-        if (status == PLAT_NOT_FOUND) {
-            sendError(connection, 404, "not_found", "No such file.");
-        } else {
-            sendPlatError(connection, status, "read_failed",
-                          "Cannot open the file.");
+// Reject binary controls and malformed UTF-8. Only a preview cut short by
+// the size limit may end in a partial character; omit it from the response.
+static bool validateTextPreview(const uint8_t* bytes, size_t* length, bool truncated) {
+    size_t i = 0;
+    while (i < *length) {
+        const size_t start = i;
+        const uint8_t first = bytes[i++];
+        if (first < 0x80) {
+            if (first == '\t' || first == '\n' || first == '\r' || first == '\f') continue;
+            if (first < 0x20 || first == 0x7f) return false;
+            continue;
         }
-        return;
+        if (first < 0xc2 || first > 0xf4) return false;
+        const size_t extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        for (size_t j = 0; j < extra; j++) {
+            if (i == *length) {
+                if (!truncated) return false;
+                *length = start;
+                return true;
+            }
+            const uint8_t next = bytes[i++];
+            if (next < 0x80 || next > 0xbf) return false;
+            // Exclude overlong sequences, surrogates and values above U+10FFFF.
+            if (j == 0 && ((first == 0xe0 && next < 0xa0) ||
+                           (first == 0xed && next >= 0xa0) ||
+                           (first == 0xf0 && next < 0x90) ||
+                           (first == 0xf4 && next >= 0x90))) return false;
+        }
     }
-    if (stat.isDir) {
-        sendError(connection, 400, "is_directory",
-                  "Path is a directory.");
-        return;
-    }
-    if (g_transferConn != -1) {
-        sendError(connection, 503, "busy",
-                  "Another transfer is already in progress.");
-        return;
-    }
-    PlatFile* file = NULL;
-    status = platFileOpenRead(path, &file);
-    if (status != PLAT_OK) {
-        sendPlatError(connection, status, "read_failed",
-                      "Cannot open the file.");
-        return;
-    }
+    return true;
+}
 
-    int64_t previewSize = stat.size;
-    bool truncated = false;
-    if (previewSize > (int64_t)TEXT_PREVIEW_MAX_BYTES) {
-        previewSize = (int64_t)TEXT_PREVIEW_MAX_BYTES;
-        truncated = true;
+static void sendText(Connection* connection, PlatFile* file, int64_t size) {
+    if (size < 0) {
+        (void)platFileClose(file);
+        sendError(connection, 500, "read_failed", "Invalid file size.");
+        return;
     }
-    if (previewSize < 0) {
-        previewSize = 0;
+    const bool truncated = size > (int64_t)TEXT_PREVIEW_MAX_BYTES;
+    size_t previewSize = truncated ? TEXT_PREVIEW_MAX_BYTES : (size_t)size;
+    size_t offset = 0;
+    while (offset < previewSize) {
+        const size_t remaining = previewSize - offset;
+        const size_t want = remaining > IO_BUFFER_BYTES ? IO_BUFFER_BYTES : remaining;
+        size_t got = 0;
+        const PlatStatus status = platFileRead(file, (int64_t)offset, g_ioBuffer + offset,
+                                               want, &got);
+        if (status != PLAT_OK || got == 0 || got > want) {
+            (void)platFileClose(file);
+            sendError(connection, 500, "read_failed", "Cannot read the preview.");
+            return;
+        }
+        offset += got;
+    }
+    // Release a save mount before waiting for the browser to receive the preview.
+    (void)platFileClose(file);
+    connection->saveDeadlineMs = 0;
+    if (!validateTextPreview(g_ioBuffer, &previewSize, truncated)) {
+        sendError(connection, 403, "not_text", "This file is not UTF-8 text.");
+        return;
     }
 
     HttpBuffer headers;
@@ -931,21 +1068,17 @@ static void handleText(Connection* connection) {
         "Cache-Control: no-store\r\n"
         "X-Content-Type-Options: nosniff\r\n"
         "\r\n",
-        (long long)previewSize, (long long)stat.size,
+        (long long)previewSize, (long long)size,
         truncated ? "true" : "false");
     if (!ok) {
         httpBufFree(&headers);
-        (void)platFileClose(file);
         sendError(connection, 500, "response_failed",
                   "Cannot build the response.");
         return;
     }
 
     g_transferConn = connIndex(connection);
-    connection->file = file;
-    connection->fileSize = previewSize;
-    connection->fileOffset = 0;
-    connection->chunkLength = 0;
+    connection->chunkLength = previewSize;
     connection->chunkSent = 0;
     sendResponse(connection, &headers);
 }
@@ -992,6 +1125,9 @@ static bool nsoImageSizeFromHeader(const uint8_t* header, uint64_t* sizeOut) {
 
 static void launchFail(Connection* connection, int status, const char* code,
                        const char* message) {
+    logLine("webfile: launch failed path=%s status=%d code=%s",
+            connection->launchPath[0] != '\0' ? connection->launchPath : "-",
+            status, code);
     launchRelease(connection);
     sendError(connection, status, code, message);
 }
@@ -1062,6 +1198,8 @@ static void completeLaunch(Connection* connection, uint16_t loaderStatus,
                        "The loader returned an unexpected reply.");
             return;
         }
+        logLine("webfile: launch ok path=%s pid=%u", connection->launchPath,
+                (unsigned)pid);
         HttpBuffer body;
         httpBufInit(&body);
         const bool ok =
@@ -1340,13 +1478,42 @@ static void handleUploadReadable(Connection* connection);
 
 static void abortUploadWithError(Connection* connection, PlatStatus status,
                                  const char* code, const char* message) {
-    const uint32_t raw = currentFailureRaw(status);
+    const uint32_t raw = connection->uploadIsSave ? platLastRaw()
+                                                    : currentFailureRaw(status);
     const int httpStatus = statusForPlat(status);
     uploadCleanup(connection);
     sendErrorJsonRaw(connection, httpStatus, code, message, raw);
 }
 
 static void finalizeUpload(Connection* connection) {
+    if (connection->uploadIsSave) {
+        const PlatStatus status = saveUploadFinish(connection->saveUpload);
+        connection->saveUpload = NULL;
+        connection->uploadInProgress = false;
+        connection->uploadIsSave = false;
+        connection->saveDeadlineMs = 0;
+        if (g_transferConn == connIndex(connection)) {
+            g_transferConn = -1;
+        }
+        if (status != PLAT_OK) {
+            sendErrorJsonRaw(connection, statusForPlat(status), "save_write_failed",
+                             "Cannot finish writing the save file.", platLastRaw());
+            return;
+        }
+        HttpBuffer body;
+        httpBufInit(&body);
+        if (!httpBufAppendString(&body, "{\"path\":") ||
+            !httpBufAppendJsonString(&body, connection->uploadPath) ||
+            !httpBufAppendFormat(&body, ",\"size\":%llu,\"replaced\":%s}",
+                                 (unsigned long long)connection->uploadTotal,
+                                 jsonBool(connection->uploadTargetExisted))) {
+            httpBufFree(&body);
+            connectionReset(connection);
+            return;
+        }
+        sendJsonBody(connection, connection->uploadTargetExisted ? 200 : 201, &body);
+        return;
+    }
     PlatStatus status = platFileClose(connection->file);
     connection->file = NULL;
     if (status != PLAT_OK) {
@@ -1426,7 +1593,117 @@ static void finalizeUpload(Connection* connection) {
                  &body);
 }
 
-static void handleUpload(Connection* connection, size_t headerBytes) {
+static PlatStatus uploadWriteChunk(Connection* connection, int64_t offset,
+                                   const void* buffer, size_t length) {
+    if (connection->uploadIsSave) {
+        return saveUploadWrite(connection->saveUpload, offset, buffer, length);
+    }
+    return platFileWrite(connection->file, offset, buffer, length);
+}
+
+static void handleSaveUpload(Connection* connection, size_t headerBytes) {
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid destination path.");
+        return;
+    }
+    if (!saveCanWritePath(path)) {
+        sendError(connection, 403, "write_forbidden",
+                  "This location is read-only.");
+        return;
+    }
+    bool overwrite = false;
+    bool overwriteValid = true;
+    if (!queryBoolParam(&connection->request, "overwrite", &overwrite,
+                        &overwriteValid) ||
+        !overwriteValid) {
+        sendError(connection, 400, "invalid_query",
+                  "overwrite must be 0 or 1.");
+        return;
+    }
+    if (g_transferConn != -1) {
+        sendError(connection, 503, "busy",
+                  "Another transfer is already in progress.");
+        return;
+    }
+    SaveUpload* upload = NULL;
+    bool targetExists = false;
+    const PlatStatus status = saveUploadOpen(
+        path, overwrite, connection->request.contentLength, &upload,
+        &targetExists);
+    if (status != PLAT_OK) {
+        switch (status) {
+        case PLAT_EXISTS:
+            sendError(connection, 409, "exists",
+                      "The destination file already exists.");
+            break;
+        case PLAT_IS_DIR:
+            sendError(connection, 409, "is_directory",
+                      "The destination is a directory.");
+            break;
+        case PLAT_NO_SPACE:
+            sendError(connection, 507, "no_space",
+                      "Not enough free space in the save.");
+            break;
+        case PLAT_NOT_FOUND:
+            sendError(connection, 404, "parent_not_found",
+                      "The destination folder does not exist.");
+            break;
+        case PLAT_NOT_DIR:
+            sendError(connection, 409, "not_directory",
+                      "The destination parent is not a folder.");
+            break;
+        default:
+            sendErrorJsonRaw(connection, statusForPlat(status),
+                             "upload_open_failed",
+                             "Cannot open the save for writing.",
+                             platLastRaw());
+            break;
+        }
+        return;
+    }
+
+    g_transferConn = connIndex(connection);
+    connection->saveUpload = upload;
+    connection->uploadInProgress = true;
+    connection->uploadIsSave = true;
+    connection->uploadTotal = (uint64_t)connection->request.contentLength;
+    connection->uploadReceived = 0;
+    connection->uploadOverwrite = overwrite;
+    connection->uploadTargetExisted = targetExists;
+    memcpy(connection->uploadPath, path, strlen(path) + 1);
+    connection->saveDeadlineMs = platNowMs() + SAVE_MOUNT_TIMEOUT_MS;
+
+    const size_t leftover = connection->headerLength > headerBytes
+                                ? connection->headerLength - headerBytes : 0;
+    if (leftover > 0 && connection->uploadTotal > 0) {
+        size_t take = leftover;
+        if ((uint64_t)take > connection->uploadTotal) {
+            take = (size_t)connection->uploadTotal;
+        }
+        if (take > 0) {
+            const PlatStatus writeStatus = uploadWriteChunk(
+                connection, 0, connection->headerBuffer + headerBytes, take);
+            if (writeStatus != PLAT_OK) {
+                abortUploadWithError(connection, writeStatus,
+                                     "upload_write_failed",
+                                     "Cannot write upload data.");
+                return;
+            }
+            connection->uploadReceived = take;
+        }
+    }
+    connection->headerLength = 0;
+    if (connection->uploadReceived >= connection->uploadTotal) {
+        finalizeUpload(connection);
+    } else {
+        connection->state = CONN_UPLOAD;
+        connection->lastActivityMs = platNowMs();
+    }
+}
+
+static void handleUpload(Connection* connection, size_t headerBytes, bool save) {
     if (!connection->request.hasContentLength) {
         sendError(connection, 411, "length_required",
                   "Content-Length is required.");
@@ -1435,6 +1712,10 @@ static void handleUpload(Connection* connection, size_t headerBytes) {
     if (connection->request.contentLength < 0) {
         sendError(connection, 400, "invalid_length",
                   "Content-Length is out of range.");
+        return;
+    }
+    if (save) {
+        handleSaveUpload(connection, headerBytes);
         return;
     }
     if (!sdEnsureOpen()) {
@@ -1603,10 +1884,9 @@ static void handleUploadReadable(Connection* connection) {
         connectionReset(connection);
         return;
     }
-    const PlatStatus writeStatus =
-        platFileWrite(connection->file,
-                      (int64_t)connection->uploadReceived, g_ioBuffer,
-                      (size_t)got);
+    const PlatStatus writeStatus = uploadWriteChunk(
+        connection, (int64_t)connection->uploadReceived, g_ioBuffer,
+        (size_t)got);
     if (writeStatus != PLAT_OK) {
         abortUploadWithError(connection, writeStatus, "upload_write_failed",
                              "Cannot write upload data.");
@@ -1619,7 +1899,62 @@ static void handleUploadReadable(Connection* connection) {
     }
 }
 
-static void handleFolder(Connection* connection) {
+static void handleSaveFolder(Connection* connection) {
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid folder path.");
+        return;
+    }
+    if (!saveCanWritePath(path)) {
+        sendError(connection, 403, "write_forbidden",
+                  "The save container itself cannot be changed.");
+        return;
+    }
+    PlatStat existing;
+    PlatStatus status = saveStat(path, &existing);
+    if (status == PLAT_OK) {
+        sendError(connection, 409, "exists", "This entry already exists.");
+        return;
+    }
+    if (status != PLAT_NOT_FOUND) {
+        sendErrorJsonRaw(connection, statusForPlat(status), "folder_failed",
+                         "Cannot check the folder path.", platLastRaw());
+        return;
+    }
+    char parent[POLICY_PATH_MAX];
+    policyParent(path, parent, sizeof(parent));
+    PlatStat parentStat;
+    status = saveStat(parent, &parentStat);
+    if (status == PLAT_NOT_FOUND) {
+        sendError(connection, 404, "parent_not_found",
+                  "The parent folder does not exist.");
+        return;
+    }
+    if (status != PLAT_OK) {
+        sendErrorJsonRaw(connection, statusForPlat(status), "folder_failed",
+                         "Cannot check the parent folder.", platLastRaw());
+        return;
+    }
+    if (!parentStat.isDir) {
+        sendError(connection, 409, "not_directory",
+                  "The parent is not a folder.");
+        return;
+    }
+    status = saveMkdir(path);
+    if (status != PLAT_OK) {
+        sendErrorJsonRaw(connection, statusForPlat(status), "folder_failed",
+                         "Cannot create the folder.", platLastRaw());
+        return;
+    }
+    sendPathJson(connection, 201, "path", path);
+}
+
+static void handleFolder(Connection* connection, bool save) {
+    if (save) {
+        handleSaveFolder(connection);
+        return;
+    }
     if (!sdEnsureOpen()) {
         sendErrorJsonRaw(connection, 503, "sd_unavailable",
                          "The SD card is not available.", g_sdOpenRc);
@@ -1681,7 +2016,130 @@ static void handleFolder(Connection* connection) {
 
 // A move changes the parent, a rename changes the basename. Both use a
 // single filesystem rename, never a copy followed by a recursive delete.
-static void handleRename(Connection* connection, bool move) {
+static void handleSaveRename(Connection* connection, bool move) {
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid source path.");
+        return;
+    }
+    if (!saveCanWritePath(path)) {
+        sendError(connection, 403, "write_forbidden",
+                  "The save container itself cannot be changed.");
+        return;
+    }
+    char parent[POLICY_PATH_MAX];
+    char newName[256];
+    const char* name = policyBaseName(path);
+    bool found = false;
+    if (move) {
+        if (!httpQueryGet(connection->request.query, "destination", parent,
+                          sizeof(parent), &found) || !found ||
+            policyValidatePath(parent) != POLICY_OK) {
+            sendError(connection, 400, "invalid_destination",
+                      "Missing or invalid destination folder.");
+            return;
+        }
+        if (!saveCanCreateIn(parent)) {
+            sendError(connection, 403, "write_forbidden",
+                      "The destination is read-only.");
+            return;
+        }
+        if (!saveSameContainer(path, parent)) {
+            sendError(connection, 409, "invalid_destination",
+                      "Entries cannot move to another save.");
+            return;
+        }
+        if (policyIsSameOrChild(parent, path)) {
+            sendError(connection, 409, "invalid_destination",
+                      "A folder cannot be moved into itself.");
+            return;
+        }
+    } else {
+        if (!httpQueryGet(connection->request.query, "name", newName,
+                          sizeof(newName), &found) || !found ||
+            policyValidateName(newName) != POLICY_OK) {
+            sendError(connection, 400, "invalid_name",
+                      "Missing or invalid new name.");
+            return;
+        }
+        name = newName;
+        policyParent(path, parent, sizeof(parent));
+    }
+    char newPath[POLICY_PATH_MAX];
+    if (!policyJoin(parent, name, newPath, sizeof(newPath))) {
+        sendError(connection, 400, "invalid_name",
+                  "The destination path is too long.");
+        return;
+    }
+    if (!saveCanWritePath(newPath)) {
+        sendError(connection, 403, "write_forbidden",
+                  "That name is reserved or read-only.");
+        return;
+    }
+    if (!saveSameContainer(path, newPath)) {
+        sendError(connection, 409, "invalid_destination",
+                  "Entries cannot move to another save.");
+        return;
+    }
+    if (move) {
+        if (g_transferConn != -1) {
+            sendError(connection, 503, "busy",
+                      "Wait for the transfer to finish.");
+            return;
+        }
+        PlatStat folder;
+        const PlatStatus folderStatus = saveStat(parent, &folder);
+        if (folderStatus != PLAT_OK) {
+            sendErrorJsonRaw(connection, statusForPlat(folderStatus), "move_failed",
+                             "Cannot open the destination folder.", platLastRaw());
+            return;
+        }
+        if (!folder.isDir) {
+            sendError(connection, 409, "not_directory",
+                      "The destination is not a folder.");
+            return;
+        }
+    }
+    const char* failure = move ? "move_failed" : "rename_failed";
+    PlatStat sourceStat;
+    PlatStatus status = saveStat(path, &sourceStat);
+    if (status == PLAT_NOT_FOUND) {
+        sendError(connection, 404, "not_found", "No such entry.");
+        return;
+    }
+    if (status != PLAT_OK) {
+        sendErrorJsonRaw(connection, statusForPlat(status), failure,
+                         "Cannot check the source.", platLastRaw());
+        return;
+    }
+    PlatStat destStat;
+    status = saveStat(newPath, &destStat);
+    if (status == PLAT_OK) {
+        sendError(connection, 409, "exists",
+                  "An entry with that name already exists.");
+        return;
+    }
+    if (status != PLAT_NOT_FOUND) {
+        sendErrorJsonRaw(connection, statusForPlat(status), failure,
+                         "Cannot check the destination.", platLastRaw());
+        return;
+    }
+    status = saveRename(path, newPath);
+    if (status != PLAT_OK) {
+        sendErrorJsonRaw(connection, statusForPlat(status), failure,
+                         move ? "Cannot move the entry." : "Cannot rename the entry.",
+                         platLastRaw());
+        return;
+    }
+    sendPathJson(connection, 200, "path", newPath);
+}
+
+static void handleRename(Connection* connection, bool move, bool save) {
+    if (save) {
+        handleSaveRename(connection, move);
+        return;
+    }
     if (!sdEnsureOpen()) {
         sendErrorJsonRaw(connection, 503, "sd_unavailable",
                          "The SD card is not available.", g_sdOpenRc);
@@ -1799,7 +2257,36 @@ static void handleRename(Connection* connection, bool move) {
     sendPathJson(connection, 200, "path", newPath);
 }
 
-static void handleDelete(Connection* connection) {
+static void handleSaveDelete(Connection* connection) {
+    char path[POLICY_PATH_MAX];
+    if (!requirePathParam(&connection->request, path, sizeof(path))) {
+        sendError(connection, 400, "invalid_path",
+                  "Missing or invalid path.");
+        return;
+    }
+    if (!saveCanWritePath(path)) {
+        sendError(connection, 403, "write_forbidden",
+                  "The save container itself cannot be deleted.");
+        return;
+    }
+    const PlatStatus status = saveDelete(path);
+    if (status == PLAT_NOT_FOUND) {
+        sendError(connection, 404, "not_found", "No such entry.");
+        return;
+    }
+    if (status != PLAT_OK) {
+        sendErrorJsonRaw(connection, statusForPlat(status), "delete_failed",
+                         "Cannot delete the entry.", platLastRaw());
+        return;
+    }
+    sendPathJson(connection, 200, "deleted", path);
+}
+
+static void handleDelete(Connection* connection, bool save) {
+    if (save) {
+        handleSaveDelete(connection);
+        return;
+    }
     if (!sdEnsureOpen()) {
         sendErrorJsonRaw(connection, 503, "sd_unavailable",
                          "The SD card is not available.", g_sdOpenRc);
@@ -1854,6 +2341,7 @@ enum {
     EP_FAVICON,
     EP_HEALTH,
     EP_VOLUMES,
+    EP_SAVE_DIAGNOSTIC,
     EP_LIST,
     EP_DOWNLOAD,
     EP_TEXT,
@@ -1879,6 +2367,7 @@ static const Endpoint g_endpoints[EP_COUNT] = {
     [EP_FAVICON] = {"/favicon.ico", "GET"},
     [EP_HEALTH] = {"/api/health", "GET"},
     [EP_VOLUMES] = {"/api/volumes", "GET"},
+    [EP_SAVE_DIAGNOSTIC] = {"/api/saves/diagnostic", "GET"},
     [EP_LIST] = {"/api/list", "GET"},
     [EP_DOWNLOAD] = {"/api/download", "GET"},
     [EP_TEXT] = {"/api/text", "GET"},
@@ -1913,6 +2402,32 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
         sendError(connection, 405, "method_not_allowed",
                   "Method not allowed for this resource.");
         return;
+    }
+    // A missing selector keeps old SD links and the hot reload client working.
+    // Never pass a request for a different volume to a legacy SD handler.
+    char volume[16];
+    bool hasVolume = false;
+    if (!httpQueryGet(request->query, "volume", volume, sizeof(volume), &hasVolume) ||
+        (hasVolume && strcmp(volume, "sd") != 0 && strcmp(volume, "save") != 0)) {
+        sendError(connection, 400, "invalid_volume", "Invalid storage location.");
+        return;
+    }
+    const bool save = hasVolume && strcmp(volume, "save") == 0;
+    if (save) {
+        if (index == EP_LAUNCH) {
+            sendError(connection, 403, "launch_forbidden",
+                      "Launching is only available from the SD card.");
+            return;
+        }
+        if (g_fsInitRc != 0) {
+            sendErrorJsonRaw(connection, 503, "fs_unavailable",
+                             "Filesystem initialization failed.", g_fsInitRc);
+            return;
+        }
+        if (g_transferConn >= 0 && g_connections[g_transferConn].saveDeadlineMs != 0) {
+            sendError(connection, 503, "busy", "A save transfer is in progress.");
+            return;
+        }
     }
     const bool isUpload = index == EP_UPLOAD;
     if (!isUpload && request->hasContentLength &&
@@ -1953,30 +2468,31 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
     case EP_VOLUMES:
         handleVolumes(connection);
         break;
+    case EP_SAVE_DIAGNOSTIC:
+        handleSaveDiagnostic(connection);
+        break;
     case EP_LIST:
-        handleList(connection);
+        handleList(connection, save);
         break;
     case EP_DOWNLOAD:
-        handleDownload(connection);
-        break;
     case EP_TEXT:
-        handleText(connection);
+        handleFileRead(connection, save, index == EP_TEXT);
         break;
     case EP_UPLOAD:
-        handleUpload(connection, headerBytes);
+        handleUpload(connection, headerBytes, save);
         break;
     case EP_LAUNCH:
         handleLaunch(connection);
         break;
     case EP_FOLDER:
-        handleFolder(connection);
+        handleFolder(connection, save);
         break;
     case EP_RENAME:
     case EP_MOVE:
-        handleRename(connection, index == EP_MOVE);
+        handleRename(connection, index == EP_MOVE, save);
         break;
     case EP_FILE:
-        handleDelete(connection);
+        handleDelete(connection, save);
         break;
     default:
         sendError(connection, 404, "not_found", "No such resource.");
@@ -2031,40 +2547,26 @@ static void handleReadHeader(Connection* connection) {
 static void handleSendHeader(Connection* connection) {
     const size_t remaining =
         connection->outgoing.length - connection->outgoingSent;
-    if (remaining == 0) {
-        httpBufFree(&connection->outgoing);
-        if (connection->file != NULL) {
-            connection->state = CONN_SEND_FILE;
-            connection->fileOffset = 0;
-            connection->chunkLength = 0;
-            connection->chunkSent = 0;
-        } else {
-            connectionReset(connection);
+    if (remaining > 0) {
+        const int sent = platSend(connection->fd,
+                                  connection->outgoing.data + connection->outgoingSent,
+                                  remaining);
+        if (sent == -1) {
+            return;
         }
-        return;
-    }
-    const int sent = platSend(connection->fd,
-                              connection->outgoing.data +
-                                  connection->outgoingSent,
-                              remaining);
-    if (sent == -1) {
-        return;
-    }
-    if (sent < 0) {
-        connectionReset(connection);
-        return;
-    }
-    connection->outgoingSent += (size_t)sent;
-    connection->lastActivityMs = platNowMs();
-    if (connection->outgoingSent < connection->outgoing.length) {
-        return;
+        if (sent < 0) {
+            connectionReset(connection);
+            return;
+        }
+        connection->outgoingSent += (size_t)sent;
+        connection->lastActivityMs = platNowMs();
+        if (connection->outgoingSent < connection->outgoing.length) {
+            return;
+        }
     }
     httpBufFree(&connection->outgoing);
-    if (connection->file != NULL) {
+    if (connection->file != NULL || connection->chunkLength > 0) {
         connection->state = CONN_SEND_FILE;
-        connection->fileOffset = 0;
-        connection->chunkLength = 0;
-        connection->chunkSent = 0;
     } else {
         connectionReset(connection);
     }
@@ -2072,9 +2574,9 @@ static void handleSendHeader(Connection* connection) {
 
 static void handleSendFile(Connection* connection) {
     if (connection->chunkSent < connection->chunkLength) {
-        const int sent = platSend(
-            connection->fd, g_ioBuffer + connection->chunkSent,
-            connection->chunkLength - connection->chunkSent);
+        const size_t pending = connection->chunkLength - connection->chunkSent;
+        const int sent = platSend(connection->fd, g_ioBuffer + connection->chunkSent,
+                                  pending > IO_BUFFER_BYTES ? IO_BUFFER_BYTES : pending);
         if (sent == -1) {
             return;
         }
@@ -2088,7 +2590,7 @@ static void handleSendFile(Connection* connection) {
             return;
         }
     }
-    if (connection->fileOffset >= connection->fileSize) {
+    if (connection->file == NULL || connection->fileOffset >= connection->fileSize) {
         connectionReset(connection);
         return;
     }
@@ -2120,16 +2622,64 @@ static void initConnection(Connection* connection, int fd, uint64_t now) {
 
 /* ----- Event loop ----- */
 
+typedef struct {
+    uint64_t nextSampleMs;
+    bool sampled;
+    bool watchingEvents;
+    uint32_t address;
+} NetworkWatch;
+
+static void checkNetwork(NetworkWatch* watch, uint64_t now, bool longPoll) {
+    if (!longPoll && now < watch->nextSampleMs) {
+        return;
+    }
+    watch->nextSampleMs = now + NET_SAMPLE_MS;
+    const char* reason = longPoll ? "poll gap" : NULL;
+    PlatNetSample sample;
+    if (platNetSample(&sample)) {
+        g_networkWatch = sample.watchingEvents ? "event+ip" : "ip";
+        watch->watchingEvents = sample.watchingEvents;
+        if (watch->sampled && sample.address != watch->address) {
+            reason = sample.address == 0 ? "address lost" : "address acquired";
+        } else if (sample.stateChanged) {
+            reason = "request event";
+        }
+        watch->sampled = true;
+        watch->address = sample.address;
+    } else {
+        g_networkWatch = "off";
+        watch->watchingEvents = false;
+    }
+    if (reason == NULL) {
+        return;
+    }
+
+    // Only the listening socket needs a new bind. Accepted clients own their
+    // file handles and keep their usual progress deadlines across a transition.
+    if (g_listener >= 0) {
+        platClose(g_listener);
+        g_listener = -1;
+    }
+    g_listenAttempted = false;
+    g_networkRefreshes++;
+    logLine("webfile: listener refresh reason=%s count=%u", reason,
+            (unsigned)g_networkRefreshes);
+}
+
 int serverRun(uint16_t port, uint32_t fsInitRc) {
     g_port = port;
     g_fsInitRc = fsInitRc;
     g_bootMs = platNowMs();
+    NetworkWatch watch = {0};
+    bool longPoll = false;
     g_listener = -1;
     g_transferConn = -1;
     g_sdOpenAttempted = false;
     g_netAttempted = false;
     g_listenAttempted = false;
     g_netReady = false;
+    logLine("webfile: server start port=%u fs_init_rc=0x%08x",
+            (unsigned)port, (unsigned)fsInitRc);
     (void)sdEnsureOpen();
 
     for (;;) {
@@ -2142,8 +2692,21 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
             uint32_t raw = 0;
             g_netReady = platNetInit(&raw);
             g_netInitRc = raw;
+            if (g_netReady && !g_netReadyLogged) {
+                g_netReadyLogged = true;
+                logLine("webfile: net ready");
+            } else if (!g_netReady && raw != g_loggedNetInitRc) {
+                g_loggedNetInitRc = raw;
+                logLine("webfile: net init failed rc=0x%08x", (unsigned)raw);
+            }
         }
-        if (g_netReady && g_listener < 0 &&
+        if (!g_netReady) {
+            platSleepMs(200);
+            continue;
+        }
+        checkNetwork(&watch, now, longPoll);
+        longPoll = false;
+        if (g_listener < 0 &&
             (!g_listenAttempted ||
              now - g_lastListenAttemptMs >= LISTEN_RETRY_MS)) {
             g_listenAttempted = true;
@@ -2168,15 +2731,20 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
             if (fd < 0) {
                 g_listenErrno = error;
                 g_listenFailures++;
+                if (error != g_loggedListenErrno) {
+                    g_loggedListenErrno = error;
+                    logLine("webfile: listen failed port=%u errno=%d",
+                            (unsigned)port, error);
+                }
             } else {
                 g_listener = fd;
                 g_listenErrno = 0;
                 g_listenerOpenedMs = now;
+                if (g_port != g_loggedListenPort) {
+                    g_loggedListenPort = g_port;
+                    logLine("webfile: listening port=%u", (unsigned)g_port);
+                }
             }
-        }
-        if (!g_netReady) {
-            platSleepMs(200);
-            continue;
         }
 
         bool anyConnection = false;
@@ -2185,10 +2753,11 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                 anyConnection = true;
             }
         }
-        // A listener from before a network transition can accept nothing and
-        // wake no poll event; refresh it while idle so the port recovers.
+        // Without events, a brief outage can leave the same IP and no POLLERR.
+        const uint64_t refreshMs = watch.watchingEvents ? LISTENER_REFRESH_MS
+                                                        : UNWATCHED_REFRESH_MS;
         if (g_listener >= 0 && !anyConnection &&
-            now - g_listenerOpenedMs >= LISTENER_REFRESH_MS) {
+            now - g_listenerOpenedMs >= refreshMs) {
             platClose(g_listener);
             g_listener = -1;
             g_listenAttempted = false;
@@ -2239,7 +2808,12 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
             }
         }
 
-        const int ready = platPoll(fds, 2 + MAX_CONNECTIONS, 1000);
+        const uint64_t pollStartMs = platNowMs();
+        const int timeoutMs = watch.nextSampleMs > pollStartMs
+                                  ? (int)(watch.nextSampleMs - pollStartMs)
+                                  : 0;
+        const int ready = platPoll(fds, 2 + MAX_CONNECTIONS, timeoutMs);
+        longPoll = platNowMs() - pollStartMs >= LONG_POLL_MS;
         if (ready < 0) {
             if (g_listener >= 0) {
                 platClose(g_listener);
@@ -2279,7 +2853,7 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                         if (slot < 0) {
                             platClose(client);
                         } else {
-                            initConnection(&g_connections[slot], client, now);
+                            initConnection(&g_connections[slot], client, platNowMs());
                         }
                     }
                 }
@@ -2343,7 +2917,8 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                     ? READ_TIMEOUT_MS
                     : (connection->state == CONN_LAUNCH ? LAUNCH_TIMEOUT_MS
                                                         : TRANSFER_TIMEOUT_MS);
-            if (after - connection->lastActivityMs > limit) {
+            if (after - connection->lastActivityMs > limit ||
+                (connection->saveDeadlineMs != 0 && after >= connection->saveDeadlineMs)) {
                 if (connection->state == CONN_LAUNCH) {
                     launchRelease(connection);
                     sendErrorJsonRaw(connection, 504, "loader_timeout",

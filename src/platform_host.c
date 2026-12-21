@@ -115,6 +115,66 @@ void platFsExit(void) {
     platSdClose();
 }
 
+// Synthetic metadata for the host integration tests, independent of the SD root.
+struct PlatSaveReader {
+    const char* scenario;
+    size_t position;
+};
+
+PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+    g_lastRaw = 0;
+    const char* scenario = getenv("WEBFILE_SAVE_FIXTURE");
+    if (scenario != NULL && strcmp(scenario, "open-error") == 0) {
+        g_lastRaw = 0x123402;
+        return PLAT_IO_ERROR;
+    }
+    PlatSaveReader* reader = calloc(1, sizeof(*reader));
+    if (reader == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    reader->scenario = scenario != NULL ? scenario : "empty";
+    *out = reader;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveReaderRead(PlatSaveReader* reader,
+                              PlatSaveInfo entries[PLAT_SAVE_BATCH], size_t* count) {
+    *count = 0;
+    const bool mixed = strcmp(reader->scenario, "mixed") == 0;
+    const bool fail = strcmp(reader->scenario, "read-error") == 0;
+    if (fail && reader->position != 0) {
+        g_lastRaw = 0x567802;
+        return PLAT_IO_ERROR;
+    }
+    size_t total = 0;
+    if (mixed) {
+        total = 5;
+    } else if (fail) {
+        total = 1;
+    } else if (strcmp(reader->scenario, "exact") == 0) {
+        total = 64;
+    } else if (strcmp(reader->scenario, "many") == 0) {
+        total = 65;
+    }
+    while (reader->position < total && *count < PLAT_SAVE_BATCH) {
+        const size_t i = reader->position++;
+        entries[(*count)++] = (PlatSaveInfo){
+            .primaryUserAccount = !mixed || i != 1,
+            .applicationId = mixed && i == 2 ? 0 : 0x0100000000000001ULL,
+            .saveDataId = 0xabcdef0000000000ULL + i,
+            .uid = {mixed && i >= 3 ? 0 : 0xfedcba9876543210ULL,
+                    mixed && i == 4 ? 1 : 0},
+            .imageBytes = 8192,
+            .index = (uint16_t)i,
+        };
+    }
+    return PLAT_OK;
+}
+
+void platSaveReaderClose(PlatSaveReader* reader) {
+    free(reader);
+}
+
 bool platSdOpen(uint32_t* outRaw) {
     struct stat info;
     if (!g_rootPresent || stat(g_root, &info) != 0 ||
@@ -202,23 +262,11 @@ PlatFileTimes platFileTimes(const char* path) {
     return times;
 }
 
-PlatStatus platDirVisit(const char* path,
-                        bool (*visit)(const char* name, bool isDir,
-                                      int64_t size, void* context),
-                        void* context) {
-    if (!g_rootPresent) {
-        return PLAT_UNAVAILABLE;
-    }
-    if (path == NULL || visit == NULL) {
-        return PLAT_INVALID;
-    }
-    char full[4200];
-    if (!translatePath(path, full, sizeof(full))) {
-        return PLAT_INVALID;
-    }
+static PlatStatus visitDirectory(const char* full, PlatDirVisitor visit, void* context) {
     DIR* dir = opendir(full);
     if (dir == NULL) {
-        return errnoStatus();
+        g_lastRaw = (uint32_t)errno;
+        return errno == ENOTDIR ? PLAT_NOT_DIR : errnoStatus();
     }
     PlatStatus status = PLAT_OK;
     for (;;) {
@@ -242,7 +290,7 @@ PlatStatus platDirVisit(const char* path,
             continue;
         }
         struct stat info;
-        if (stat(child, &info) != 0) {
+        if (lstat(child, &info) != 0 || S_ISLNK(info.st_mode)) {
             continue;
         }
         const bool isDir = S_ISDIR(info.st_mode);
@@ -253,6 +301,17 @@ PlatStatus platDirVisit(const char* path,
     }
     closedir(dir);
     return status;
+}
+
+PlatStatus platDirVisit(const char* path, PlatDirVisitor visit, void* context) {
+    if (!g_rootPresent) {
+        return PLAT_UNAVAILABLE;
+    }
+    char full[4200];
+    if (visit == NULL || !translatePath(path, full, sizeof(full))) {
+        return PLAT_INVALID;
+    }
+    return visitDirectory(full, visit, context);
 }
 
 PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
@@ -279,6 +338,273 @@ PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
     handle->stream = stream;
     *out = handle;
     return PLAT_OK;
+}
+
+static bool removeTree(const char* full);
+
+// Save fixtures live outside the simulated SD, one directory per save data ID.
+// Missing final components are allowed only for create and rename targets.
+static PlatStatus savePath(const PlatSaveInfo* info, const char* path,
+                           char* full, size_t capacity, bool allowMissingFinal) {
+    const char* root = getenv("WEBFILE_SAVE_ROOT");
+    g_lastRaw = 0;
+    if (root == NULL || root[0] == '\0') {
+        g_lastRaw = EACCES;
+        return PLAT_DENIED;
+    }
+    int n = snprintf(full, capacity, "%s/%016llx", root,
+                     (unsigned long long)info->saveDataId);
+    if (n < 0 || (size_t)n >= capacity) {
+        return PLAT_INVALID;
+    }
+    // Do not follow fixture symlinks across profiles or into the SD tree.
+    const char* cursor = path;
+    for (;;) {
+        struct stat st;
+        const bool exists = lstat(full, &st) == 0;
+        if (!exists && errno != ENOENT) {
+            g_lastRaw = (uint32_t)errno;
+            return errnoStatus();
+        }
+        if (exists && S_ISLNK(st.st_mode)) {
+            return PLAT_DENIED;
+        }
+        if (*cursor == '\0' || strcmp(cursor, "/") == 0) {
+            if (!exists && !allowMissingFinal) {
+                g_lastRaw = ENOENT;
+                return PLAT_NOT_FOUND;
+            }
+            return PLAT_OK;
+        }
+        if (!exists) {
+            if (!allowMissingFinal) {
+                g_lastRaw = ENOENT;
+                return PLAT_NOT_FOUND;
+            }
+        } else if (!S_ISDIR(st.st_mode)) {
+            return PLAT_NOT_DIR;
+        }
+        const char* end = strchr(cursor + 1, '/');
+        size_t length = end ? (size_t)(end - cursor) : strlen(cursor);
+        if (length >= capacity - (size_t)n) {
+            return PLAT_INVALID;
+        }
+        memcpy(full + n, cursor, length);
+        n += (int)length;
+        full[n] = '\0';
+        cursor += length;
+    }
+}
+
+PlatStatus platSaveDirVisit(const PlatSaveInfo* info, const char* path,
+                            PlatDirVisitor visit, void* context) {
+    char full[4200];
+    PlatStatus status = savePath(info, path, full, sizeof(full), false);
+    return status == PLAT_OK ? visitDirectory(full, visit, context) : status;
+}
+
+PlatStatus platSaveOpenRead(const PlatSaveInfo* info, const char* path,
+                            PlatFile** out, int64_t* size) {
+    char full[4200];
+    PlatStatus status = savePath(info, path, full, sizeof(full), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    FILE* stream = fopen(full, "rb");
+    if (stream == NULL) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    struct stat st;
+    if (fstat(fileno(stream), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(stream);
+        return PLAT_INVALID;
+    }
+    PlatFile* file = malloc(sizeof(*file));
+    if (file == NULL) {
+        fclose(stream);
+        return PLAT_UNAVAILABLE;
+    }
+    file->stream = stream;
+    *out = file;
+    *size = st.st_size;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveStat(const PlatSaveInfo* info, const char* path,
+                        PlatStat* out) {
+    if (out == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(info, path, full, sizeof(full), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return PLAT_DENIED;
+    }
+    out->isDir = S_ISDIR(st.st_mode);
+    out->size = out->isDir ? 0 : (int64_t)st.st_size;
+    return PLAT_OK;
+}
+
+struct PlatSaveSession {
+    PlatSaveInfo info;
+};
+
+PlatStatus platSaveSessionOpen(const PlatSaveInfo* info, PlatSaveSession** out) {
+    if (info == NULL || out == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(info, "/", full, sizeof(full), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    PlatSaveSession* session = malloc(sizeof(*session));
+    if (session == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    session->info = *info;
+    *out = session;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionStat(PlatSaveSession* session, const char* path,
+                               PlatStat* out) {
+    return session == NULL ? PLAT_INVALID : platSaveStat(&session->info, path, out);
+}
+
+PlatStatus platSaveSessionSpace(PlatSaveSession* session, int64_t* outFree) {
+    if (session == NULL || outFree == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(&session->info, "/", full, sizeof(full), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    struct statvfs space;
+    if (statvfs(full, &space) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    *outFree = (int64_t)space.f_bavail * (int64_t)space.f_frsize;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionCreateFile(PlatSaveSession* session, const char* path,
+                                     int64_t size, PlatFile** out) {
+    (void)size;
+    if (session == NULL || out == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(&session->info, path, full, sizeof(full), true);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    FILE* stream = fopen(full, "wbx");
+    if (stream == NULL) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    PlatFile* handle = malloc(sizeof(*handle));
+    if (handle == NULL) {
+        fclose(stream);
+        return PLAT_IO_ERROR;
+    }
+    handle->stream = stream;
+    *out = handle;
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionMkdir(PlatSaveSession* session, const char* path) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(&session->info, path, full, sizeof(full), true);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    if (mkdir(full, 0755) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionDelete(PlatSaveSession* session, const char* path) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    PlatStatus status = savePath(&session->info, path, full, sizeof(full), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return PLAT_DENIED;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (!removeTree(full)) {
+            g_lastRaw = (uint32_t)(errno != 0 ? errno : EIO);
+            return errnoStatus();
+        }
+    } else if (unlink(full) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionRename(PlatSaveSession* session, const char* from,
+                                 const char* to) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    char fullFrom[4200], fullTo[4200];
+    PlatStatus status = savePath(&session->info, from, fullFrom, sizeof(fullFrom), false);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    status = savePath(&session->info, to, fullTo, sizeof(fullTo), true);
+    if (status != PLAT_OK) {
+        return status;
+    }
+    struct stat st;
+    if (lstat(fullTo, &st) == 0) {
+        return PLAT_EXISTS;
+    }
+    if (rename(fullFrom, fullTo) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    return PLAT_OK;
+}
+
+PlatStatus platSaveSessionCommit(PlatSaveSession* session) {
+    if (session == NULL) {
+        return PLAT_INVALID;
+    }
+    free(session);
+    return PLAT_OK;
+}
+
+void platSaveSessionClose(PlatSaveSession* session) {
+    free(session);
 }
 
 PlatStatus platFileOpenWrite(const char* path, int64_t size, PlatFile** out) {
@@ -489,6 +815,10 @@ PlatStatus platSpace(const char* path, int64_t* outFree, int64_t* outTotal) {
     return PLAT_OK;
 }
 
+uint32_t platProcessId(void) {
+    return (uint32_t)getpid();
+}
+
 uint64_t platNowMs(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -511,6 +841,11 @@ bool platNetInit(uint32_t* outRaw) {
 }
 
 void platNetExit(void) {
+}
+
+bool platNetSample(PlatNetSample* out) {
+    (void)out;
+    return false;
 }
 
 int platListen(uint16_t port, int* outErrno) {

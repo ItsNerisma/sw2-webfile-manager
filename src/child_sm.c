@@ -6,7 +6,7 @@
 #include <switch/sf/hipc.h>
 
 // Protocol constants from CivSwitchNativeLoader's child_sm_protocol.h.
-#define CHILD_SM_SERVICE_NAME "mig:usr"
+#define CHILD_SM_SERVICE_NAME "ro:1"
 #define CHILD_SM_SERVICE_SPACE 1u
 #define CHILD_SM_COMMAND_ATTACH 0u
 #define CHILD_SM_MAGIC 0x31484d53u // "SMH1"

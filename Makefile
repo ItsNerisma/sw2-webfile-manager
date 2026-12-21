@@ -11,8 +11,8 @@ CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
           -I$(SDK)/include -Isrc
 
-NX_SOURCES := src/main.c src/server.c src/http.c src/policy.c \
-              src/platform_nx.c src/child_sm.c
+NX_SOURCES := src/main.c src/server.c src/http.c src/policy.c src/saves.c \
+              src/platform_nx.c src/child_sm.c src/log.c
 NX_OBJECTS := $(patsubst src/%.c,build/%.o,$(NX_SOURCES))
 WEB_FILES := src/web/index.html src/web/styles.css src/web/app.js
 WEB_ASM := build/web_assets.s
@@ -21,10 +21,13 @@ WEB_OBJECT := build/web_assets.o
 HOST_CC ?= cc
 HOST_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
                -D_FILE_OFFSET_BITS=64 -Isrc
-HOST_CORE_SOURCES := src/server.c src/http.c src/policy.c src/platform_host.c
+HOST_CORE_SOURCES := src/server.c src/http.c src/policy.c src/platform_host.c \
+                     src/log.c src/saves.c
 HOST_SERVER := build/host/host_server
 HOST_TEST_POLICY := build/host/test_policy
 HOST_TEST_HTTP := build/host/test_http
+HOST_TEST_RECOVERY := build/host/test_recovery
+HOST_HEADERS := $(wildcard src/*.h)
 
 .PHONY: all clean check test host-test
 
@@ -59,14 +62,24 @@ $(HOST_TEST_HTTP): tests/test_http.c src/http.c src/policy.c src/http.h src/poli
 	mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_http.c src/http.c src/policy.c -o $@
 
-$(HOST_SERVER): tests/host_main.c $(HOST_CORE_SOURCES) $(WEB_ASM) Makefile
+build/host/recovery_server.o: src/server.c $(HOST_HEADERS) Makefile
+	mkdir -p build/host
+	$(HOST_CC) $(HOST_CFLAGS) -DplatNowMs=testNowMs -DplatPoll=testPoll \
+	    -DplatNetSample=testNetSample -DplatListen=testListen -c $< -o $@
+
+$(HOST_TEST_RECOVERY): tests/test_recovery.c build/host/recovery_server.o \
+                       $(filter-out src/server.c,$(HOST_CORE_SOURCES)) $(WEB_ASM)
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
+
+$(HOST_SERVER): tests/host_main.c $(HOST_CORE_SOURCES) $(HOST_HEADERS) $(WEB_ASM) Makefile
 	mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) tests/host_main.c $(HOST_CORE_SOURCES) \
 	    $(WEB_ASM) -o $@
 
-test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_SERVER)
+test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_TEST_RECOVERY) $(HOST_SERVER)
 	./$(HOST_TEST_POLICY)
 	./$(HOST_TEST_HTTP)
+	./$(HOST_TEST_RECOVERY)
 	python3 tests/test_server.py ./$(HOST_SERVER)
 
 clean:

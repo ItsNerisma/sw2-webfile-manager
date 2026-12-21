@@ -2,10 +2,14 @@
     "use strict";
 
     const state = {
+        route: "home",
+        volumeId: "sd",
         path: "/",
+        volumes: [],
         entries: [],
         canCreate: false,
-        volumeId: "sd",
+        uploading: false,
+        listStatus: "loading",
         sort: "name",
         descending: false,
         truncated: false,
@@ -13,9 +17,18 @@
     };
 
     const els = {
+        home: document.getElementById("home"),
+        homeRefresh: document.getElementById("home-refresh"),
+        volumeCount: document.getElementById("volume-count"),
+        volumes: document.getElementById("volumes"),
+        explorer: document.getElementById("explorer"),
+        rootLink: document.getElementById("root-link"),
+        rootIcon: document.getElementById("root-icon"),
+        rootLabel: document.getElementById("root-label"),
+        mount: document.getElementById("mount"),
         volume: document.getElementById("volume"),
         volumeLabel: document.getElementById("volume-label"),
-        used: document.getElementById("used"),
+        freeSpace: document.getElementById("free-space"),
         meter: document.getElementById("meter"),
         count: document.getElementById("count"),
         readOnly: document.getElementById("read-only"),
@@ -29,6 +42,8 @@
         newFolder: document.getElementById("new-folder"),
         uploadInput: document.getElementById("upload-input"),
         uploadButton: document.getElementById("upload-button"),
+        dropHint: document.getElementById("drop-hint"),
+        dropPath: document.getElementById("drop-path"),
         list: document.getElementById("list"),
         selectAll: document.getElementById("select-all"),
         selection: document.getElementById("selection"),
@@ -48,6 +63,11 @@
     };
 
     let statusTimer;
+    let routeRequest = 0;
+    let viewerRequest = 0;
+    let pickerRequest = 0;
+    let lastChecked = null;
+
     function setStatus(message, isError) {
         clearTimeout(statusTimer);
         els.status.textContent = message || "";
@@ -86,6 +106,29 @@
         }
         const index = path.lastIndexOf("/");
         return index <= 0 ? "/" : path.slice(0, index);
+    }
+
+    // Keep query building manual so spaces stay %20 for the C decoder.
+    function apiUrl(endpoint, params) {
+        const pairs = [];
+        for (const key of Object.keys(params)) {
+            const value = params[key];
+            if (value === undefined || value === null) continue;
+            pairs.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(value)));
+        }
+        return pairs.length ? endpoint + "?" + pairs.join("&") : endpoint;
+    }
+
+    function listUrl(volumeId, path) {
+        return apiUrl("/api/list", { volume: volumeId, path: path });
+    }
+
+    function downloadUrl(volumeId, path) {
+        return apiUrl("/api/download", { volume: volumeId, path: path });
+    }
+
+    function textUrl(volumeId, path) {
+        return apiUrl("/api/text", { volume: volumeId, path: path });
     }
 
     async function fetchChecked(url, options) {
@@ -144,28 +187,234 @@
         return svg;
     }
 
+    function volumeInfo(volumeId) {
+        return state.volumes.find(item => item.id === volumeId) || null;
+    }
+
+    function volumeLabel(volumeId) {
+        const volume = volumeInfo(volumeId);
+        if (volume?.label) return volume.label;
+        if (volumeId === "sd") return "SD card";
+        if (volumeId === "save") return "Game saves";
+        return volumeId;
+    }
+
+    function isSaveVolume(volumeId) {
+        return volumeId === "save";
+    }
+
+    function isSaveIndex() {
+        return isSaveVolume(state.volumeId) && parentPath(state.path) === "/";
+    }
+
+    function volumeIsReadOnly(volumeId) {
+        const volume = volumeInfo(volumeId);
+        return Boolean(volume && volume.writable === false);
+    }
+
+    function entryCanWrite(entry) {
+        return state.route === "volume" &&
+            !volumeIsReadOnly(state.volumeId) && Boolean(entry.canWrite);
+    }
+
+    function entryCanLaunch(entry) {
+        return state.route === "volume" && state.volumeId === "sd" && Boolean(entry.canLaunch);
+    }
+
+    function routeHash(volumeId, path) {
+        const encoded = encodePath(path);
+        // Historical SD links stay path-only (#%2F etc.).
+        if (volumeId === "sd") return "#" + encoded;
+        return "#" + volumeId + ":" + encoded;
+    }
+
+    function parseRouteFromHash(hash) {
+        let decoded;
+        try {
+            decoded = decodeURIComponent(hash.slice(1));
+        } catch (_) {
+            return { kind: "home" };
+        }
+        const match = /^(?:(sd|save):)?(\/.*)$/.exec(decoded);
+        if (!match) return { kind: "home" };
+        return { kind: "volume", volumeId: match[1] || "sd", path: match[2] };
+    }
+
+    function updateWriteControls() {
+        const save = isSaveVolume(state.volumeId);
+        const readOnly = volumeIsReadOnly(state.volumeId);
+        const canCreate = !readOnly && state.canCreate;
+        const browsingIndex = isSaveIndex();
+        els.explorer.classList.toggle("save-volume", save);
+        els.explorer.classList.toggle("save-index", browsingIndex);
+        els.newFolder.disabled = !canCreate;
+        els.uploadButton.disabled = !canCreate || state.uploading;
+        if (els.uploadButton.disabled) els.dropHint.hidden = true;
+        els.newFolder.hidden = els.uploadButton.hidden = readOnly || browsingIndex;
+        els.readOnly.hidden = save || state.listStatus !== "ready" || canCreate;
+    }
+
+    function renderHeader() {
+        if (state.route === "home") {
+            els.volumeLabel.textContent = "Storage";
+            if (!state.volumes.length) {
+                els.volume.textContent = "Loading…";
+            } else {
+                const ready = state.volumes.filter(item => item.state === "ready").length;
+                els.volume.textContent = `${ready} of ${state.volumes.length} available`;
+            }
+            els.meter.hidden = true;
+            return;
+        }
+
+        const volume = volumeInfo(state.volumeId);
+        els.volumeLabel.textContent = volume?.label || volumeLabel(state.volumeId);
+        els.meter.hidden = true;
+        if (volumeIsReadOnly(state.volumeId)) {
+            els.volume.textContent = volume?.state === "unavailable" ? "Unavailable" : "Read-only";
+            return;
+        }
+        if (isSaveVolume(state.volumeId)) {
+            // Listing a save uses a read-only mount. Write access is checked on each edit.
+            if (state.listStatus === "loading") els.volume.textContent = "Loading…";
+            else if (state.listStatus === "error") els.volume.textContent = "Unavailable";
+            else els.volume.textContent = state.canCreate ? "Editing enabled" : "Read-only";
+            return;
+        }
+        if (volume?.state === "ready") {
+            els.volume.textContent = formatBytes(volume.freeBytes) + " free of " + formatBytes(volume.totalBytes);
+            if (Number.isFinite(volume.freeBytes) && volume.totalBytes > 0) {
+                const percentFree = Math.min(100, Math.max(0, 100 * volume.freeBytes / volume.totalBytes));
+                els.freeSpace.style.width = percentFree + "%";
+                els.meter.title = percentFree.toFixed(1) + "% free";
+                els.meter.hidden = false;
+            }
+        } else if (volume?.state === "capacity_unavailable") {
+            els.volume.textContent = "Capacity unavailable";
+        } else if (volume?.inserted === false) {
+            els.volume.textContent = "No card inserted";
+        } else if (volume) {
+            els.volume.textContent = "Unavailable";
+        } else {
+            els.volume.textContent = "Loading…";
+        }
+    }
+
     function renderPath() {
-        els.up.hidden = state.path === "/";
-        const root = document.querySelector("#path .root");
-        root.removeAttribute("aria-current");
-        document.getElementById("mount").textContent = state.volumeId + ":/";
+        const volumeId = state.volumeId;
+        const save = isSaveVolume(volumeId);
+        const atRoot = state.path === "/";
+        const backLabel = atRoot ? "Back to storage locations" : "Parent folder";
+        els.up.hidden = false;
+        els.up.setAttribute("aria-label", backLabel);
+        els.up.title = backLabel;
+
+        els.rootLabel.textContent = volumeLabel(volumeId);
+        els.mount.textContent = volumeId + ":/";
+        els.rootLink.href = routeHash(volumeId, "/");
+        els.rootLink.title = volumeId + ":/";
+        els.rootLink.removeAttribute("aria-current");
+        els.rootIcon.setAttribute("class", "icon icon-volume " + (save ? "icon-save" : "icon-sd"));
+        const use = els.rootIcon.querySelector("use");
+        if (use) use.setAttribute("href", save ? "#i-save" : "#i-sd");
+
         els.segments.replaceChildren();
         let path = "/";
-        for (const part of state.path.split("/").filter(Boolean)) {
+        const parts = state.path.split("/").filter(Boolean);
+        for (const [index, part] of parts.entries()) {
             path = joinPath(path, part);
-            const crumb = element("a", "", part);
-            crumb.href = "#" + encodePath(path);
-            crumb.title = state.volumeId + ":" + path;
+            const profile = save && index === 1;
+            const crumb = element("a", "", profile ? part.slice(0, 6) + "…" + part.slice(-6) : part);
+            if (profile) crumb.setAttribute("aria-label", part);
+            crumb.href = routeHash(volumeId, path);
+            crumb.title = volumeId + ":" + path;
             els.segments.append(icon("next"), crumb);
         }
-        const current = els.segments.lastElementChild || root;
+        const current = els.segments.lastElementChild || els.rootLink;
         current.setAttribute("aria-current", "page");
         els.segments.scrollLeft = els.segments.scrollWidth;
     }
 
+    function volumeStateText(volume) {
+        if (volume.state === "ready") return "Ready";
+        if (volume.state === "capacity_unavailable") return "Capacity unavailable";
+        if (volume.inserted === false) return "No card inserted";
+        return "Unavailable";
+    }
+
+    function volumeSizeText(volume) {
+        if (volume.state !== "ready") return "—";
+        if (typeof volume.freeBytes === "number" && isFinite(volume.freeBytes) &&
+            typeof volume.totalBytes === "number" && isFinite(volume.totalBytes)) {
+            return formatBytes(volume.freeBytes) + " free of " + formatBytes(volume.totalBytes);
+        }
+        return "—";
+    }
+
+    function volumeRow(volume) {
+        const row = element("tr");
+        const main = element("td", "entry");
+        const name = element("a", "entry-name");
+        name.href = routeHash(volume.id, "/");
+        name.title = "Open " + (volume.label || volumeLabel(volume.id)) + " (" + volume.id + ":/)";
+        name.append(icon(isSaveVolume(volume.id) ? "save" : "sd"),
+            element("span", "filename", volume.id + ":/"));
+        if (volume.state !== "ready") {
+            const stateBadge = element("span", "badge");
+            stateBadge.append(element("span", "", volumeStateText(volume)));
+            name.append(stateBadge);
+        }
+        const cell = element("div", "name-cell");
+        cell.append(name);
+        main.append(cell);
+        row.append(main, element("td", "size", volumeSizeText(volume)));
+        const actions = element("td", "actions");
+        const open = element("a", "quiet");
+        open.href = name.href;
+        open.title = name.title;
+        open.setAttribute("aria-label", name.title);
+        open.append(icon("next"));
+        actions.append(open);
+        row.append(actions);
+        return row;
+    }
+
+    function homeMessageRow(text, isError = false) {
+        const row = element("tr");
+        const cell = element("td", "empty" + (isError ? " error" : ""), text);
+        cell.colSpan = 3;
+        row.append(cell);
+        return row;
+    }
+
+    function renderHome() {
+        els.volumeCount.textContent = state.volumes.length === 1 ? "1 volume" : `${state.volumes.length} volumes`;
+        if (!state.volumes.length) {
+            els.volumes.replaceChildren(homeMessageRow("No storage locations are available."));
+            return;
+        }
+        els.volumes.replaceChildren(...state.volumes.map(volumeRow));
+    }
+
+    function renderHomeError(error) {
+        const message = error?.message || "Cannot load storage locations.";
+        setStatus(message, true);
+        els.volumeCount.textContent = "";
+        const row = homeMessageRow("", true);
+        const cell = row.firstElementChild;
+        const retry = element("button", "button", "Retry");
+        retry.type = "button";
+        retry.onclick = () => {
+            setStatus("");
+            refresh();
+        };
+        cell.append(element("p", "", message), retry);
+        els.volumes.replaceChildren(row);
+    }
+
     function downloadLink(entry, withLabel) {
         const link = element("a", withLabel ? "button primary" : "quiet");
-        link.href = "/api/download?path=" + encodePath(joinPath(state.path, entry.name));
+        link.href = downloadUrl(state.volumeId, joinPath(state.path, entry.name));
         link.download = entry.name;
         link.title = "Download " + entry.name;
         link.setAttribute("aria-label", link.title);
@@ -174,9 +423,9 @@
         return link;
     }
 
-    let viewerRequest = 0;
     async function openText(entry) {
         const request = ++viewerRequest;
+        const volumeId = state.volumeId;
         const path = joinPath(state.path, entry.name);
         els.details.close();
         document.getElementById("viewer-title").replaceChildren(
@@ -189,12 +438,12 @@
         meta.classList.remove("error");
         content.hidden = true;
         content.textContent = "";
-        download.href = "/api/download?path=" + encodePath(path);
+        download.href = downloadUrl(volumeId, path);
         download.download = entry.name;
         download.title = "Download " + entry.name;
         els.viewer.showModal();
         try {
-            const response = await fetchChecked("/api/text?path=" + encodePath(path));
+            const response = await fetchChecked(textUrl(volumeId, path));
             const text = await response.text();
             if (request !== viewerRequest || !els.viewer.open) return;
             if (!text) {
@@ -213,13 +462,19 @@
             content.scrollTop = 0;
         } catch (error) {
             if (request !== viewerRequest || !els.viewer.open) return;
+            if (error.code === "not_text") {
+                entry.canView = false;
+                els.viewer.close();
+                showDetails(entry);
+                return;
+            }
             meta.textContent = error.message;
             meta.classList.add("error");
         }
     }
 
     function confirmLaunch(entry) {
-        if (!entry.canLaunch) return;
+        if (!entryCanLaunch(entry)) return;
         const path = joinPath(state.path, entry.name);
         els.details.close();
         document.getElementById("launch-title").replaceChildren(
@@ -244,7 +499,7 @@
             progress.hidden = false;
             result.textContent = "Launching…";
             try {
-                await fetchJson("/api/launch?path=" + encodePath(path), { method: "POST" });
+                await fetchJson(apiUrl("/api/launch", { volume: "sd", path: path }), { method: "POST" });
                 result.textContent = "Launched on your console.";
                 result.classList.add("success");
             } catch (error) {
@@ -273,14 +528,16 @@
         property("Location", state.volumeId + ":" + state.path);
         property("Type", entry.type === "dir" ? "Folder" : "File");
         if (entry.type === "file") property("Size", entry.size.toLocaleString("en") + " bytes");
-        property("Modified", formatTime(entry.modified, true));
-        property("Created", formatTime(entry.created, true));
-        property("Accessed", formatTime(entry.accessed, true));
-        property("Access", entry.canWrite ? "Read and write" : "Read-only");
+        if (!isSaveVolume(state.volumeId)) {
+            property("Modified", formatTime(entry.modified, true));
+            property("Created", formatTime(entry.created, true));
+            property("Accessed", formatTime(entry.accessed, true));
+        }
+        property("Access", entryCanWrite(entry) ? "Read and write" : "Read-only");
 
         const actions = document.getElementById("entry-actions");
         actions.replaceChildren();
-        if (entry.canWrite) {
+        if (entryCanWrite(entry)) {
             const remove = element("button", "danger", "Delete");
             const rename = element("button", "", "Rename");
             const move = element("button", "", "Move");
@@ -289,7 +546,7 @@
             move.onclick = () => chooseDestination([entry]);
             actions.append(remove, rename, move);
         }
-        if (entry.canLaunch) {
+        if (entryCanLaunch(entry)) {
             const launch = element("button", "primary", "Launch");
             launch.onclick = () => confirmLaunch(entry);
             actions.append(launch);
@@ -303,15 +560,13 @@
         els.details.showModal();
     }
 
-    let lastChecked = null;
-
     function selectedEntries() {
-        return state.entries.filter(entry => entry.canWrite && state.selected.has(entry.name));
+        return state.entries.filter(entry => entryCanWrite(entry) && state.selected.has(entry.name));
     }
 
     function updateSelection() {
         const count = state.selected.size;
-        const available = state.entries.filter(entry => entry.canWrite).length;
+        const available = state.entries.filter(entry => entryCanWrite(entry)).length;
         els.selectAll.disabled = !available;
         els.selectAll.checked = count > 0 && count === available;
         els.selectAll.indeterminate = count > 0 && count < available;
@@ -330,7 +585,7 @@
     }
 
     function selectAll() {
-        selectItems(new Set(state.entries.filter(entry => entry.canWrite).map(entry => entry.name)));
+        selectItems(new Set(state.entries.filter(entry => entryCanWrite(entry)).map(entry => entry.name)));
     }
 
     function selectionBox(entry) {
@@ -339,9 +594,10 @@
         box.type = "checkbox";
         box.value = entry.name;
         box.setAttribute("aria-label", "Select " + entry.name);
-        box.disabled = !entry.canWrite;
+        const writable = entryCanWrite(entry);
+        box.disabled = !writable;
         box.checked = state.selected.has(entry.name);
-        label.title = entry.canWrite ? "Select " + entry.name : "Read-only";
+        label.title = writable ? "Select " + entry.name : "Read-only";
         box.onclick = event => {
             // Use the visible order, not the order returned by the filesystem.
             let range = [box];
@@ -368,22 +624,27 @@
         const main = element("td", "entry");
         const name = element("button", "entry-name");
         name.title = entry.name;
-        name.append(icon(entryKind(entry)), element("span", "filename", entry.name));
-        name.onclick = entry.type === "dir"
-            ? () => navigate(joinPath(state.path, entry.name))
-            : entry.canView
-                ? () => openText(entry)
-                : entry.canLaunch
-                    ? () => confirmLaunch(entry)
-                    : () => showDetails(entry);
-        if (!entry.canWrite) {
+        const filename = element("span", "filename", entry.name);
+        if (isSaveIndex() && state.path !== "/") {
+            // On narrow screens, wrap between the two 64-bit words of the profile ID.
+            filename.replaceChildren(entry.name.slice(0, 16), element("wbr"), entry.name.slice(16));
+        }
+        name.append(icon(entryKind(entry)), filename);
+        name.onclick = () => {
+            if (entry.type === "dir") navigate(state.volumeId, joinPath(state.path, entry.name));
+            else if (entryCanLaunch(entry)) confirmLaunch(entry);
+            else if (entry.canView) openText(entry);
+            else showDetails(entry);
+        };
+        if (!isSaveIndex() && !entryCanWrite(entry)) {
             const lock = element("span", "badge");
             lock.title = "Read-only";
             lock.append(icon("lock"), element("span", "", "Read-only"));
             name.append(lock);
         }
         const cell = element("div", "name-cell");
-        cell.append(selectionBox(entry), name);
+        if (!isSaveIndex()) cell.append(selectionBox(entry));
+        cell.append(name);
         main.append(cell);
         row.append(main, element("td", "size", entry.type === "dir" ? "Folder" : formatBytes(entry.size)));
         for (const field of ["modified", "created"]) {
@@ -428,11 +689,25 @@
         updateSelection();
         if (!entries.length) {
             const row = element("tr");
-            const cell = element("td", "empty", "This folder is empty.");
+            const message = isSaveVolume(state.volumeId)
+                ? (state.path === "/" ? "No game saves found." : "This folder is empty.")
+                : "This folder is empty.";
+            const cell = element("td", "empty", message);
             cell.colSpan = 5;
             row.append(cell);
             els.list.append(row);
         }
+    }
+
+    function renderListError(error) {
+        els.truncated.hidden = true;
+        const message = error?.message || "Cannot open this location.";
+        const row = element("tr");
+        const cell = element("td", "empty error", message + " Use the parent button to go back.");
+        cell.colSpan = 5;
+        row.append(cell);
+        els.list.replaceChildren(row);
+        updateSelection();
     }
 
     function showProgress(visible, label, fraction) {
@@ -444,11 +719,14 @@
         els.progressBar.value = Math.max(0, Math.min(100, Math.round(fraction * 100)));
     }
 
-    function uploadWithProgress(file, destPath, overwrite, onProgress) {
+    function uploadWithProgress(volumeId, file, destPath, overwrite, onProgress) {
         return new Promise(function (resolve, reject) {
             const request = new XMLHttpRequest();
-            const url = "/api/upload?path=" + encodePath(destPath) +
-                "&overwrite=" + (overwrite ? "1" : "0");
+            const url = apiUrl("/api/upload", {
+                volume: volumeId,
+                path: destPath,
+                overwrite: overwrite ? "1" : "0",
+            });
             request.open("POST", url);
             request.upload.onprogress = function (event) {
                 if (event.lengthComputable) {
@@ -485,11 +763,11 @@
         });
     }
 
-    async function uploadOneWithRetry(file, destPath, overwrite, index, total) {
+    async function uploadOneWithRetry(volumeId, file, destPath, overwrite, index, total) {
         let allowOverwrite = overwrite;
         for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
-                await uploadWithProgress(file, destPath, allowOverwrite, function (loaded, loadedTotal) {
+                await uploadWithProgress(volumeId, file, destPath, allowOverwrite, function (loaded, loadedTotal) {
                     const prefix = total > 1 ? "(" + (index + 1) + "/" + total + ") " : "";
                     showProgress(
                         true,
@@ -508,17 +786,35 @@
                     setStatus("Skipped " + file.name + ".");
                     return;
                 }
-                setStatus('Upload "' + file.name + '" failed: ' + error.message, true);
-                return;
+                throw error;
             }
         }
     }
 
+    function canUpload() {
+        return state.route === "volume" && !els.uploadButton.disabled && !document.querySelector("dialog[open]");
+    }
+
     async function handleUploads(files) {
+        if (!files.length || !canUpload()) return;
+        state.uploading = true;
+        updateWriteControls();
+        try {
+            await uploadFiles(files);
+        } finally {
+            state.uploading = false;
+            showProgress(false);
+            updateWriteControls();
+        }
+    }
+
+    async function uploadFiles(files) {
+        const volumeId = state.volumeId;
         const destination = state.path;
         const known = new Map(state.entries.map(function (entry) {
             return [entry.name, entry];
         }));
+        const failures = [];
         for (let index = 0; index < files.length; index += 1) {
             const file = files[index];
             const destPath = joinPath(destination, file.name);
@@ -526,107 +822,138 @@
             const existing = known.get(file.name);
             if (existing) {
                 if (existing.type !== "file") {
-                    setStatus('Cannot replace folder "' + file.name + '".', true);
+                    failures.push(file.name + ": Cannot replace a folder.");
                     continue;
                 }
-                if (!window.confirm('Replace "' + file.name + '" on the SD card?')) {
+                const where = isSaveVolume(volumeId) ? " in this save?" : " on the SD card?";
+                if (!window.confirm('Replace "' + file.name + '"' + where)) {
                     continue;
                 }
                 overwrite = true;
             }
-            await uploadOneWithRetry(file, destPath, overwrite, index, files.length);
+            try {
+                await uploadOneWithRetry(volumeId, file, destPath, overwrite, index, files.length);
+            } catch (error) {
+                failures.push(file.name + ": " + error.message);
+            }
         }
-        showProgress(false);
+        if (failures.length) setStatus("Upload failed: " + failures.join(" · "), true);
         await refresh();
     }
 
-    let listingRequest = 0;
-    async function loadPath(path) {
-        const request = ++listingRequest;
-        els.details.close();
-        els.edit.close();
-        els.picker.close();
-        state.path = path;
-        state.entries = [];
-        state.selected.clear();
-        updateSelection();
-        state.canCreate = false;
-        els.newFolder.disabled = els.uploadButton.disabled = true;
+    function showHome() {
+        els.home.hidden = false;
+        els.explorer.hidden = true;
         els.readOnly.hidden = true;
+        els.volumeCount.textContent = "";
+        els.volumes.replaceChildren(homeMessageRow("Loading storage locations…"));
+        renderHeader();
+    }
+
+    function showExplorer() {
+        els.home.hidden = true;
+        els.explorer.hidden = false;
+    }
+
+    function prepareExplorerLoading() {
         els.truncated.hidden = true;
         els.list.replaceChildren();
         els.count.textContent = "Loading…";
-        renderPath();
+        updateWriteControls();
+        updateSelection();
+    }
+
+    async function loadPath(volumeId, path, request) {
         try {
-            const listing = await fetchJson("/api/list?path=" + encodePath(path));
-            if (request !== listingRequest) return;
-            state.path = listing.path;
-            state.volumeId = listing.volumeId;
-            state.entries = listing.entries;
-            state.truncated = listing.truncated;
-            state.canCreate = listing.canCreate;
-            els.newFolder.disabled = els.uploadButton.disabled = !state.canCreate;
-            els.readOnly.hidden = state.canCreate;
-            renderPath();
+            const listing = await fetchJson(listUrl(volumeId, path));
+            if (request !== routeRequest) return;
+            if (listing.volumeId !== volumeId || listing.path !== path) {
+                throw new Error("The server returned a different location.");
+            }
+            state.listStatus = "ready";
+            state.entries = Array.isArray(listing.entries) ? listing.entries : [];
+            state.truncated = Boolean(listing.truncated);
+            state.canCreate = Boolean(listing.canCreate);
+            updateWriteControls();
+            renderHeader();
             renderList();
         } catch (error) {
-            if (request !== listingRequest) return;
+            if (request !== routeRequest) return;
+            state.listStatus = "error";
+            state.canCreate = false;
+            updateWriteControls();
+            renderHeader();
             els.count.textContent = "";
-            setStatus(error.message, true);
+            renderListError(error);
+            setStatus(error.message || "Cannot open this location.", true);
         }
     }
 
-    function navigate(path) {
-        if (path === state.path) {
-            loadPath(path);
+    async function loadVolumes(request) {
+        let data;
+        try {
+            data = await fetchJson("/api/volumes");
+        } catch (error) {
+            if (request !== routeRequest) return;
+            if (state.route === "home") {
+                renderHomeError(error);
+            }
+            renderHeader();
             return;
         }
-        const target = "#" + encodePath(path);
-        if (window.location.hash === target) {
-            loadPath(path);
-        } else {
-            window.location.hash = target;
+        if (request !== routeRequest) return;
+        state.volumes = Array.isArray(data?.volumes) ? data.volumes : [];
+        if (state.route === "home") {
+            renderHome();
+        } else if (state.route === "volume") {
+            updateWriteControls();
+            renderPath();
         }
+        renderHeader();
     }
 
-    function pathFromHash() {
-        const raw = window.location.hash.replace(/^#/, "");
-        if (!raw) {
-            return "/";
+    async function showRoute(route) {
+        const request = ++routeRequest;
+        viewerRequest += 1;
+        pickerRequest += 1;
+        els.details.close();
+        els.edit.close();
+        els.picker.close();
+        if (els.viewer.open) els.viewer.close();
+
+        state.route = route.kind;
+        state.volumeId = route.volumeId;
+        state.path = route.path || "/";
+        state.entries = [];
+        state.canCreate = false;
+        state.listStatus = "loading";
+        if (isSaveVolume(state.volumeId) && (state.sort === "modified" || state.sort === "created")) {
+            setSort("name", false);
         }
-        try {
-            return decodeURIComponent(raw);
-        } catch (_) {
-            return "/";
+        state.truncated = false;
+        state.selected.clear();
+        if (route.kind === "home") {
+            state.volumes = [];
+            showHome();
+            await loadVolumes(request);
+            return;
         }
+        showExplorer();
+        prepareExplorerLoading();
+        renderPath();
+        renderHeader();
+        await Promise.allSettled([
+            loadVolumes(request),
+            loadPath(state.volumeId, state.path, request),
+        ]);
     }
 
-    async function loadVolumes() {
-        let volume;
-        try {
-            const data = await fetchJson("/api/volumes");
-            volume = data.volumes.find(item => item.id === state.volumeId);
-        } catch (error) {
-            setStatus(error.message, true);
-        }
-        els.meter.hidden = true;
-        if (volume) {
-            els.volumeLabel.textContent = volume.label;
-            document.getElementById("root-label").textContent = volume.label;
-        }
-        if (volume?.state === "ready") {
-            els.volume.textContent = formatBytes(volume.freeBytes) + " free of " + formatBytes(volume.totalBytes);
-            if (volume.totalBytes > 0) {
-                const percent = 100 * (1 - volume.freeBytes / volume.totalBytes);
-                els.used.style.width = Math.min(100, Math.max(0, percent)) + "%";
-                els.meter.title = percent.toFixed(1) + "% used";
-                els.meter.hidden = false;
-            }
-        } else if (volume?.state === "capacity_unavailable") {
-            els.volume.textContent = "Capacity unavailable";
-        } else {
-            els.volume.textContent = volume?.inserted === false ? "No card inserted" : "Unavailable";
-        }
+    function navigate(volumeId, path) {
+        window.location.hash = routeHash(volumeId, path);
+    }
+
+    async function refresh() {
+        await showRoute(parseRouteFromHash(window.location.hash));
     }
 
     function ask(title, action, initialName = "", question = "", entries = []) {
@@ -654,6 +981,11 @@
     }
 
     async function newFolder() {
+        if (state.route !== "volume" || volumeIsReadOnly(state.volumeId) || !state.canCreate) {
+            setStatus("This folder is read-only.", true);
+            return;
+        }
+        const volumeId = state.volumeId;
         const folder = state.path;
         const name = await ask("New folder", "Create");
         if (!name) {
@@ -661,7 +993,7 @@
         }
         const target = joinPath(folder, name);
         try {
-            await fetchJson("/api/folder?path=" + encodePath(target), { method: "POST" });
+            await fetchJson(apiUrl("/api/folder", { volume: volumeId, path: target }), { method: "POST" });
             setStatus("Created " + name + ".");
             await refresh();
         } catch (error) {
@@ -670,6 +1002,11 @@
     }
 
     async function renameEntry(entry) {
+        if (!entryCanWrite(entry)) {
+            setStatus("This entry is read-only.", true);
+            return;
+        }
+        const volumeId = state.volumeId;
         const source = joinPath(state.path, entry.name);
         const name = await ask("Rename", "Rename", entry.name);
         if (!name || name === entry.name) {
@@ -677,7 +1014,7 @@
         }
         try {
             await fetchJson(
-                "/api/rename?path=" + encodePath(source) + "&name=" + encodePath(name),
+                apiUrl("/api/rename", { volume: volumeId, path: source, name: name }),
                 { method: "POST" }
             );
             setStatus("Renamed to " + name + ".");
@@ -692,18 +1029,28 @@
     }
 
     async function deleteEntries(entries) {
+        if (!entries.length || entries.some(entry => !entryCanWrite(entry))) {
+            setStatus("Selected entries are read-only.", true);
+            return;
+        }
+        const volumeId = state.volumeId;
         const source = state.path;
         const warning = entries.some(entry => entry.type === "dir")
             ? "This will also delete everything inside the selected folders. This cannot be undone."
             : "This cannot be undone.";
         if (await ask("Delete " + itemCount(entries) + " permanently?", "Delete", "", warning, entries)) {
-            await runBatch(source, entries, null);
+            await runBatch(volumeId, source, entries, null);
         }
     }
 
-    let pickerRequest = 0;
     function chooseDestination(entries) {
+        if (state.route !== "volume" || volumeIsReadOnly(state.volumeId) || !entries.length) {
+            return;
+        }
+        const volumeId = state.volumeId;
         const source = state.path;
+        // A save move must stay below the same application and profile.
+        const root = isSaveVolume(volumeId) ? source.split("/").slice(0, 3).join("/") : "/";
         els.details.close();
         document.getElementById("move-title").textContent = entries.length === 1
             ? `Move “${entries[0].name}”` : "Move " + itemCount(entries);
@@ -713,23 +1060,23 @@
             const request = ++pickerRequest;
             const atSource = path === source;
             const location = document.getElementById("move-path");
-            location.textContent = state.volumeId + ":" + path;
+            location.textContent = volumeId + ":" + path;
             location.scrollTop = location.scrollHeight;
-            els.moveUp.disabled = path === "/";
+            els.moveUp.disabled = path === root;
             els.moveUp.onclick = () => browse(parentPath(path));
             els.moveHere.disabled = true;
             els.moveNote.textContent = "";
             els.folders.replaceChildren(element("p", "", "Loading…"));
             try {
-                const listing = await fetchJson("/api/list?path=" + encodePath(path));
+                const listing = await fetchJson(listUrl(volumeId, path));
                 if (!els.picker.open || request !== pickerRequest) return;
                 const folders = listing.entries.filter(entry => entry.type === "dir");
                 els.folders.replaceChildren();
                 for (const folder of folders) {
                     const button = element("button");
                     const moving = atSource && entries.some(entry => entry.name === folder.name);
-                    button.disabled = moving || !folder.canWrite;
-                    button.append(icon("dir"), element("span", "", folder.name), icon(button.disabled ? "lock" : "next"));
+                    button.disabled = moving;
+                    button.append(icon("dir"), element("span", "", folder.name), icon("next"));
                     button.onclick = () => browse(joinPath(path, folder.name));
                     els.folders.append(button);
                 }
@@ -750,7 +1097,7 @@
                 if (listing.truncated) els.moveNote.textContent += " Only the first 512 entries were checked.";
                 els.moveHere.onclick = () => {
                     els.picker.close();
-                    runBatch(source, entries, path);
+                    runBatch(volumeId, source, entries, path);
                 };
             } catch (error) {
                 if (request === pickerRequest) els.folders.replaceChildren(element("p", "", error.message));
@@ -761,7 +1108,7 @@
 
     // Snapshot the source before opening a dialog: even browser history changes
     // must not redirect a pending request to a different file of the same name.
-    async function runBatch(source, entries, destination) {
+    async function runBatch(volumeId, source, entries, destination) {
         const moving = destination !== null;
         const title = document.getElementById("batch-title");
         const progress = document.getElementById("batch-progress");
@@ -778,12 +1125,22 @@
         els.batch.showModal();
         for (const entry of entries) {
             title.textContent = `${moving ? "Moving" : "Deleting"} ${progress.value + 1} of ${entries.length}`;
-            const path = encodePath(joinPath(source, entry.name));
+            const entryPath = joinPath(source, entry.name);
             try {
                 if (moving) {
-                    await fetchJson(`/api/move?path=${path}&destination=${encodePath(destination)}`, { method: "POST" });
+                    await fetchJson(
+                        apiUrl("/api/move", {
+                            volume: volumeId,
+                            path: entryPath,
+                            destination: destination,
+                        }),
+                        { method: "POST" }
+                    );
                 } else {
-                    await fetchJson("/api/file?path=" + path, { method: "DELETE" });
+                    await fetchJson(
+                        apiUrl("/api/file", { volume: volumeId, path: entryPath }),
+                        { method: "DELETE" }
+                    );
                 }
             } catch (error) {
                 failed.add(entry.name);
@@ -803,8 +1160,9 @@
         await refresh();
         els.batch.oncancel = null;
         if (failed.size) {
-            if (state.path === source) {
-                const remaining = state.entries.filter(entry => entry.canWrite && failed.has(entry.name));
+            if (state.route === "volume" && state.volumeId === volumeId &&
+                state.listStatus === "ready" && state.path === source) {
+                const remaining = state.entries.filter(entry => entryCanWrite(entry) && failed.has(entry.name));
                 selectItems(new Set(remaining.map(entry => entry.name)));
             }
             title.textContent = `${summary} · ${failed.size} failed`;
@@ -813,21 +1171,22 @@
             done.querySelector("button").focus();
         } else {
             els.batch.close();
-            setStatus(summary + (moving ? ` to ${state.volumeId}:${destination}` : "") + ".");
+            setStatus(summary + (moving ? ` to ${volumeId}:${destination}` : "") + ".");
         }
     }
 
-    async function refresh() {
-        await Promise.allSettled([loadVolumes(), loadPath(state.path)]);
+    function setSort(field, descending) {
+        state.sort = field;
+        state.descending = descending;
+        document.querySelector("[aria-sort]").removeAttribute("aria-sort");
+        const button = document.querySelector(`[data-sort="${field}"]`);
+        button.parentElement.setAttribute("aria-sort", descending ? "descending" : "ascending");
     }
 
     for (const button of document.querySelectorAll("[data-sort]")) {
         button.onclick = () => {
             const field = button.dataset.sort;
-            state.descending = state.sort === field ? !state.descending : field !== "name";
-            state.sort = field;
-            document.querySelector("[aria-sort]").removeAttribute("aria-sort");
-            button.parentElement.setAttribute("aria-sort", state.descending ? "descending" : "ascending");
+            setSort(field, state.sort === field ? !state.descending : field !== "name");
             if (state.entries.length) renderList();
         };
     }
@@ -841,9 +1200,15 @@
     document.getElementById("viewer-close").onclick = () => els.viewer.close();
     els.uploadButton.onclick = () => els.uploadInput.click();
     els.up.addEventListener("click", function () {
-        navigate(parentPath(state.path));
+        if (state.route !== "volume") return;
+        if (state.path === "/") window.location.hash = "";
+        else navigate(state.volumeId, parentPath(state.path));
     });
     els.refresh.addEventListener("click", function () {
+        setStatus("");
+        refresh();
+    });
+    els.homeRefresh.addEventListener("click", function () {
         setStatus("");
         refresh();
     });
@@ -851,28 +1216,45 @@
     els.uploadInput.addEventListener("change", async function () {
         const files = Array.from(els.uploadInput.files || []);
         els.uploadInput.value = "";
-        if (!files.length) {
-            return;
-        }
-        if (!state.canCreate) {
-            setStatus("This folder is read-only.", true);
-            return;
-        }
         await handleUploads(files);
+    });
+    // Cancel file drops even outside writable folders so the browser won't open the file.
+    window.addEventListener("dragover", event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        const allowed = canUpload();
+        event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+        if (allowed && els.dropHint.hidden) {
+            els.dropPath.textContent = state.volumeId + ":" + state.path;
+        }
+        els.dropHint.hidden = !allowed;
+    });
+    window.addEventListener("dragleave", event => {
+        if (!event.relatedTarget) els.dropHint.hidden = true;
+    });
+    window.addEventListener("drop", event => {
+        els.dropHint.hidden = true;
+        const transfer = event.dataTransfer;
+        if (!transfer.types.includes("Files")) return;
+        event.preventDefault();
+        if (!canUpload()) return;
+        if (Array.from(transfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+            setStatus("Drop files only, not folders.", true);
+            return;
+        }
+        handleUploads(Array.from(transfer.files));
     });
     els.segments.addEventListener("scroll", () => {
         els.segments.classList.toggle("scrolled", els.segments.scrollLeft > 0);
     });
-    new ResizeObserver(() => {
-        els.segments.scrollLeft = els.segments.scrollWidth;
-    }).observe(els.segments);
-    window.addEventListener("hashchange", function () {
+    if (typeof ResizeObserver === "function") {
+        new ResizeObserver(() => {
+            els.segments.scrollLeft = els.segments.scrollWidth;
+        }).observe(els.segments);
+    }
+    window.addEventListener("hashchange", () => {
         setStatus("");
-        loadPath(pathFromHash());
+        refresh();
     });
-
-    (async function start() {
-        state.path = pathFromHash();
-        await refresh();
-    })();
+    refresh();
 })();

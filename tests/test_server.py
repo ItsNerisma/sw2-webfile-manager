@@ -208,15 +208,71 @@ class FakeLoader:
         self.thread.join(timeout=2)
 
 
-def run(root, port):
+SAVE_DIAGNOSTIC = "/api/saves/diagnostic"
+SAVE_APP = "0100000000000001"
+SAVE_UID_ONE = "fedcba98765432100000000000000000"
+SAVE_UID_TWO = "00000000000000000000000000000001"
+
+
+def run_save_diagnostic(binary, root):
+    def probe(scenario):
+        server = Server(binary, root, free_port(), {"WEBFILE_SAVE_FIXTURE": scenario})
+        try:
+            status, data, _ = json_request(server.port, "GET", SAVE_DIAGNOSTIC)
+            check(status == 200 and data is not None, f"save diagnostic: {scenario}")
+            check(data["count"] == len(data["entries"]), "save count matches response")
+            return data
+        finally:
+            server.stop()
+
+    mixed = probe("mixed")
+    check(mixed["scanned"] == 5 and mixed["count"] == 2 and mixed["complete"],
+          "exclude unrelated records, zero application ID and unset UID")
+    check(mixed["entries"][0] == {
+        "applicationId": "0100000000000001", "saveDataId": "abcdef0000000000",
+        "uid": ["fedcba9876543210", "0000000000000000"], "index": 0,
+        "imageBytes": 8192,
+    }, "preserve 64-bit identifiers and raw image size")
+    check(mixed["entries"][1]["uid"] == ["0000000000000000", "0000000000000001"],
+          "either UID word can identify the user")
+
+    denied = probe("open-error")
+    check(denied["openResult"] == "0x123402" and denied["readResult"] is None
+          and not denied["complete"] and not denied["entries"],
+          "failed open is not an empty successful enumeration")
+    partial = probe("read-error")
+    check(partial["openResult"] == "0x0" and partial["readResult"] == "0x567802"
+          and not partial["complete"] and partial["count"] == 1,
+          "report a failed read after a short nonempty batch")
+    exact = probe("exact")
+    check(exact["count"] == 64 and exact["complete"] and not exact["truncated"],
+          "exactly 64 records fit")
+    many = probe("many")
+    check(many["count"] == many["scanned"] == 64 and many["truncated"]
+          and not many["complete"], "bound save enumeration across batches")
+
+
+def run(root, port, pid):
+    status, data, _ = json_request(port, "GET", SAVE_DIAGNOSTIC)
+    check(status == 200 and data == {
+        "space": "User", "type": "Account", "rank": "Primary",
+        "openResult": "0x0", "readResult": "0x0", "entries": [],
+        "scanned": 0, "count": 0, "complete": True, "truncated": False,
+    }, "empty Account save enumeration")
+    status, _, _ = request(port, "POST", SAVE_DIAGNOSTIC)
+    check(status == 405, "save diagnostic is GET only")
+
     # Health and static assets load without storage.
     status, health, data = json_request(port, "GET", "/api/health")
     check(status == 200, f"health status {status}")
     check(health["status"] == "ok", "health status field")
     check(health["fsInitResult"] == "0x0", f"fsInitResult {health}")
     check(health["netReady"] is True, "netReady")
+    check(health["networkWatch"] == "off", "host has no NIFM monitor")
+    check(health["networkRefreshes"] == 0, "no network change at startup")
     check(health["listener"] is True, "listener up")
     check(health["port"] == port, "health port")
+    check(health["pid"] == pid, "health identifies the running manager")
     check(health["sdOpen"] is True, "sdOpen")
     check(health["smProxy"] is False, "host smProxy default")
     check(health["smStage"] == 0, "host smStage default")
@@ -262,6 +318,7 @@ def run(root, port):
     check(entries["nso"]["type"] == "dir" and entries["nso"]["canWrite"] is True, "nso entry writable")
     check(entries["Nintendo"]["canWrite"] is False, "Nintendo read-only entry")
     check(entries["main"]["canDownload"] is True, "main downloadable")
+    check(entries["main"]["canView"] is False, "loader image is not text")
     check(entries["main"]["canWrite"] is False, "main read-only entry")
 
     check(entries["nso"]["modified"] == int((root / "nso").stat().st_mtime), "folder modified")
@@ -281,6 +338,16 @@ def run(root, port):
     check(entries["hello.nso"]["canView"] is False, "nso view flag")
     check(entries["notes.txt"]["canView"] is True, "txt view flag")
     check(entries["notes.txt"]["canLaunch"] is False, "txt launch flag")
+
+    check(entries["game.nro"]["canView"] is False, "nro view flag")
+    for name in ("settings.ini", "unknown.format", ".config", "empty"):
+        check(entries[name]["canView"] is True, f"preview candidate: {name}")
+        status, _, data = request(port, "GET", "/api/text?path=" + quote("/nso/" + name))
+        check(status == 200 and data == (root / "nso" / name).read_bytes(), f"text preview: {name}")
+
+    check(entries["README"]["canView"] is True, "extensionless view flag")
+    status, _, data = request(port, "GET", "/api/text?path=" + quote("/nso/README"))
+    check(status == 200 and data == b"SD notes\n", "extensionless preview")
 
     check(entries["server.Log"]["canView"] is True, "log view flag")
     status, _, data = request(port, "GET", "/api/text?path=" + quote("/nso/server.Log"))
@@ -305,7 +372,19 @@ def run(root, port):
     check(status == 200 and data == big_text[: 256 * 1024], "large text preview bytes")
     check(headers.get("X-Preview-Truncated") == "true", "large text truncated")
     check(headers.get("X-File-Size") == str(len(big_text)), "large text full size")
+    status, headers, data = request(port, "GET", "/api/text?path=/nso/split.utf8")
+    check(status == 200 and data == b"x" * (256 * 1024 - 2)
+          and headers.get("X-Preview-Truncated") == "true", "preview ends before split UTF-8 character")
+    for body in (b"abc\x00def", b"\x7fELF", b"a" * 70000 + b"\x01", b"\xff", b"\xc0\xaf",
+                 b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"incomplete\xe2\x82"):
+        (root / "nso" / "not-text.txt").write_bytes(body)
+        status, payload, _ = json_request(port, "GET", "/api/text?path=/nso/not-text.txt")
+        check(status == 403 and payload["error"]["code"] == "not_text", f"binary refused: {body[-8:]!r}")
+    status, _, data = request(port, "GET", "/api/download?path=/nso/not-text.txt")
+    check(status == 200 and data == body, "download remains available after preview refusal")
     for path, expected in (
+        ("/main", 403),
+        ("/nso/game.nro", 403),
         ("/nso/hello.nso", 403),
         ("/Nintendo/Album/photo.jpg", 403),
         ("/.webfile-manager/existing.txt", 404),
@@ -690,6 +769,271 @@ def run_launches(root, port, launch_port):
     )
 
 
+def run_save_volume(binary, root):
+    save_root = Path(tempfile.mkdtemp(prefix="webfile-save-"))
+    try:
+        nso_bytes = build_nso(0x200)
+        save_one = save_root / "abcdef0000000000"
+        save_two = save_root / "abcdef0000000004"
+        for folder in (save_one, save_two):
+            folder.mkdir()
+        (save_one / "data.bin").write_bytes(b"save-one")
+        (save_one / "readme.txt").write_bytes(b"save one note\n")
+        (save_one / "settings").write_bytes(b"music=on\n")
+        (save_one / "options.ini").write_bytes(b"[audio]\nvolume=42\n")
+        (save_one / "game.nso").write_bytes(nso_bytes)
+        (save_one / "nested").mkdir()
+        (save_one / "nested" / "inner.dat").write_bytes(b"inner")
+        (save_two / "data.bin").write_bytes(b"save-two")
+        path_one = f"/{SAVE_APP}/{SAVE_UID_ONE}"
+        path_two = f"/{SAVE_APP}/{SAVE_UID_TWO}"
+        unknown_profile = f"/{SAVE_APP}/{'f' * 32}"
+        sd_same = root / SAVE_APP / SAVE_UID_ONE
+        sd_same.mkdir(parents=True)
+        (sd_same / "data.bin").write_bytes(b"sd-same-path")
+        (sd_same / "readme.txt").write_bytes(b"sd same note\n")
+        (sd_same / "sd-only.txt").write_bytes(b"sd only")
+
+        def api(endpoint, path, volume="save", extra=""):
+            query = f"path={quote(path)}" + (f"&volume={volume}" if volume else "") + extra
+            return f"/api/{endpoint}?{query}"
+
+        def expect(port, method, url, status, body=None, *, label):
+            got, payload, _ = json_request(port, method, url, body)
+            ok = not (200 <= got < 300) if status is None else got == status
+            check(ok, f"{label}: {method} {url}: {got} {payload}")
+
+        def expect_bytes(port, url, expected, label):
+            status, _, data = request(port, "GET", url)
+            check(status == 200 and data == expected, f"{label}: {status} {data!r}")
+
+        def check_read_only(entry, label):
+            flags = ("canWrite", "canDownload", "canView", "canLaunch")
+            check(entry["type"] == "dir" and all(entry[k] is False for k in flags), f"{label}: {entry}")
+
+        env = {"WEBFILE_SAVE_FIXTURE": "mixed", "WEBFILE_SAVE_ROOT": str(save_root)}
+        server = Server(binary, root, free_port(), env)
+        try:
+            port = server.port
+
+            def save_listing(path, expected, label, can_create=False, can_write=False):
+                status, listing, _ = json_request(port, "GET", api("list", path))
+                check(status == 200 and listing["volumeId"] == "save" and listing["path"] == path
+                      and listing["canCreate"] is can_create and listing["canWrite"] is can_write
+                      and sorted(e["name"] for e in listing["entries"]) == sorted(expected),
+                      f"{label}: {status} {listing}")
+                return {e["name"]: e for e in listing["entries"]}
+
+            status, payload, _ = json_request(port, "GET", "/api/volumes")
+            check(status == 200 and payload is not None, "save volumes status")
+            volumes = {v["id"]: v for v in payload["volumes"]}
+            sd, save = volumes["sd"], volumes["save"]
+            check(len(payload["volumes"]) == 2 and set(volumes) == {"sd", "save"}, f"volume ids: {payload['volumes']}")
+            check(sd["label"] == "SD card" and sd["state"] == "ready" and sd["writable"]
+                  and sd["totalBytes"] >= sd["freeBytes"], f"sd volume unchanged: {sd}")
+            check(save == {"id": "save", "label": "Game saves", "state": "ready", "writable": True}, "save volume")
+            check_read_only(save_listing("/", [SAVE_APP], "save root")[SAVE_APP], "save application read-only")
+            profiles = save_listing(f"/{SAVE_APP}", [SAVE_UID_ONE, SAVE_UID_TWO], "save profiles")
+            for name, entry in profiles.items():
+                check_read_only(entry, f"save profile {name} read-only")
+            entries = save_listing(path_one, {"data.bin", "readme.txt", "settings", "options.ini", "game.nso", "nested"},
+                                   "save content", can_create=True)
+            save_listing(path_two, {"data.bin"}, "second profile isolation", can_create=True)
+            save_listing(path_one + "/nested", {"inner.dat"}, "save subfolder",
+                         can_create=True, can_write=True)
+            check(all(e["canWrite"] and not e["canLaunch"] for e in entries.values()),
+                  "save content writable except launch")
+            for name, expected in (
+                ("data.bin", {"type": "file", "size": len(b"save-one"), "canDownload": True, "canView": False}),
+                ("readme.txt", {"canDownload": True, "canView": True}),
+                ("settings", {"canDownload": True, "canView": True}),
+                ("game.nso", {"canDownload": True, "canView": False, "canLaunch": False}),
+                ("nested", {"type": "dir", "canWrite": True, "canDownload": False, "canView": False}),
+            ):
+                check(all(entries[name].get(k) == v for k, v in expected.items()), f"save {name}: {entries[name]}")
+            for path, expected in (
+                (path_one + "/data.bin", b"save-one"), (path_two + "/data.bin", b"save-two"),
+                (path_one + "/nested/inner.dat", b"inner"),
+            ):
+                expect_bytes(port, api("download", path), expected, f"save download {path}")
+            status, headers, data = request(port, "GET", api("text", path_one + "/readme.txt"))
+            check(status == 200 and data == b"save one note\n"
+                  and headers.get("Content-Disposition") == "inline", f"save text preview: {status} {data!r}")
+            expect_bytes(port, api("text", path_one + "/settings"), b"music=on\n", "extensionless save preview")
+            expect_bytes(port, api("text", path_one + "/options.ini"), b"[audio]\nvolume=42\n", "save ini preview")
+            (save_one / "options.ini").write_bytes(b"\x00\x01")
+            expect(port, "GET", api("text", path_one + "/options.ini"), 403, label="binary save preview refused")
+            expect_bytes(port, api("download", path_one + "/options.ini"), b"\x00\x01", "save reopened after refusal")
+            expect(port, "GET", api("text", path_one + "/data.bin"), 403, label="save non-text preview refused")
+            for endpoint, path, label in (
+                ("download", path_one, "save folder download refused"),
+                ("list", path_one + "/data.bin", "save file listing refused"),
+            ):
+                expect(port, "GET", api(endpoint, path), 400, label=label)
+            for endpoint, path in (
+                ("list", "/ffffffffffffffff"), ("list", unknown_profile),
+                ("download", unknown_profile + "/data.bin"), ("text", unknown_profile + "/readme.txt"),
+                ("list", path_one + "/missing"), ("download", path_one + "/missing.bin"),
+                ("text", path_one + "/missing.txt"),
+            ):
+                expect(port, "GET", api(endpoint, path), None, label="save absence refused")
+            for endpoint, suffix, expected in (
+                ("download", "/data.bin", b"sd-same-path"), ("text", "/readme.txt", b"sd same note\n"),
+            ):
+                expect_bytes(port, api(endpoint, path_one + suffix, "sd"), expected, f"sd {endpoint}")
+            status, listing, _ = json_request(port, "GET", api("list", path_one, "sd"))
+            sd_names = {e["name"] for e in listing["entries"]}
+            check(status == 200 and listing["volumeId"] == "sd"
+                  and sd_names >= {"data.bin", "readme.txt", "sd-only.txt"}
+                  and sd_names.isdisjoint({"nested", "game.nso"}), f"sd isolated: {listing}")
+            for url, expected, label in (
+                (api("download", path_one + "/data.bin", None), b"sd-same-path", "default volume is sd"),
+                (api("text", "/nso/notes.txt", None), b"line one\nline two\n", "default sd text"),
+                (api("download", "/nso/hello.nso", "sd"), b"hello-nso", "explicit sd volume"),
+            ):
+                expect_bytes(port, url, expected, label)
+
+            # A paused download holds the save, but must not block SD browsing.
+            with (save_two / "large.bin").open("wb") as stream:
+                stream.truncate(32 * 1024 * 1024)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                url = api("download", path_two + "/large.bin")
+                client.sendall(f"GET {url} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                check(client.recv(256).startswith(b"HTTP/1.1 200"), "save transfer started")
+                expect(port, "GET", api("list", path_two), 503, label="save transfer busy")
+                expect(port, "GET", api("list", "/", "sd"), 200, label="SD still available")
+            for _ in range(50):
+                status, _, _ = request(port, "GET", api("list", path_two))
+                if status != 503:
+                    break
+                time.sleep(0.02)
+            check(status == 200, "save released after disconnect")
+
+            invalid_bases = (
+                ("GET", api("list", "/", None), None),
+                ("GET", api("download", "/nso/hello.nso", None), None),
+                ("GET", api("text", "/nso/notes.txt", None), None),
+                ("POST", api("upload", "/invalid.bin", None), b"x"),
+                ("POST", api("folder", path_one + "/newdir", None), None),
+                ("POST", api("rename", path_one + "/data.bin", None) + "&name=" + quote("renamed.bin"), None),
+                ("POST", api("move", path_one + "/data.bin", None) + "&destination=" + quote("/"), None),
+                ("DELETE", api("file", path_one + "/data.bin", None), None),
+                ("POST", api("launch", "/nso/good.nso", None), None),
+            )
+            for query in ("&volume=", "&volume=bogus", "&volume=sd&volume=save", "&volume=save&volume=sd", "&%76olume=save"):
+                for method, base_url, body in invalid_bases:
+                    expect(port, method, base_url + query, 400, body, label=f"invalid volume {query!r}")
+            # Writes use the same request shapes as SD, without touching the SD copy.
+            container_ops = (
+                ("POST", api("upload", path_one, extra="&overwrite=1"), b"x"),
+                ("POST", api("folder", f"/{SAVE_APP}/newprofile"), None),
+                ("POST", api("rename", path_one) + "&name=" + quote("moved"), None),
+                ("POST", api("move", path_one) + "&destination=" + quote("/"), None),
+                ("DELETE", api("file", path_one), None),
+                ("POST", api("upload", path_one + "/.webfile-manager.upload"), b"x"),
+                ("POST", api("launch", path_one + "/game.nso"), None),
+            )
+            for method, url, body in container_ops:
+                expect(port, method, url, 403, body, label="save container edit refused")
+            status, created, _ = json_request(port, "POST", api("upload", path_one + "/new.bin"), b"new")
+            check(status == 201 and created["size"] == 3 and created["replaced"] is False,
+                  f"save upload created: {status} {created}")
+            check((save_one / "new.bin").read_bytes() == b"new", "save upload written")
+            expect_bytes(port, api("download", path_one + "/new.bin"), b"new", "save upload readback")
+            expect(port, "POST", api("upload", path_one + "/new.bin"), 409, b"other",
+                   label="save upload collision")
+            check((save_one / "new.bin").read_bytes() == b"new", "collision left file unchanged")
+            status, replaced, _ = json_request(
+                port, "POST", api("upload", path_one + "/new.bin", extra="&overwrite=1"), b"replaced")
+            check(status == 200 and replaced["size"] == 8 and replaced["replaced"] is True,
+                  f"save overwrite replaced: {status} {replaced}")
+            check((save_one / "new.bin").read_bytes() == b"replaced", "save overwrite content")
+            expect(port, "POST", api("upload", path_one + "/missing/new.bin"), 404, b"x",
+                   label="save upload missing parent")
+
+            status, folder, _ = json_request(port, "POST", api("folder", path_one + "/newdir"), None)
+            check(status == 201 and folder["path"] == path_one + "/newdir", f"save folder created: {status} {folder}")
+            check((save_one / "newdir").is_dir(), "save folder exists on fixture")
+            expect(port, "POST", api("folder", path_one + "/newdir"), 409, None,
+                   label="save folder collision")
+            status, _, data = request(
+                port, "POST", api("upload", path_one + "/newdir/item.txt"), body=b"item")
+            check(status == 201 and data and True, "save upload inside new folder")
+            status, moved, _ = json_request(
+                port, "POST", api("move", path_one + "/newdir/item.txt")
+                + "&destination=" + quote(path_one), None)
+            check(status == 200 and moved["path"] == path_one + "/item.txt", f"save move: {status} {moved}")
+            status, renamed, _ = json_request(
+                port, "POST", api("rename", path_one + "/item.txt") + "&name=" + quote("renamed.txt"), None)
+            check(status == 200 and renamed["path"] == path_one + "/renamed.txt", f"save rename: {status} {renamed}")
+            expect_bytes(port, api("text", path_one + "/renamed.txt"), b"item", "save renamed text")
+            expect(port, "POST", api("move", path_one + "/new.bin") + "&destination=" + quote(path_two),
+                   409, None, label="save cross-container move refused")
+            check((save_one / "new.bin").read_bytes() == b"replaced" and
+                  (save_two / "data.bin").read_bytes() == b"save-two",
+                  "cross-container move changed nothing")
+            status, deleted, _ = json_request(port, "DELETE", api("file", path_one + "/newdir"), None)
+            check(status == 200 and deleted["deleted"] == path_one + "/newdir", f"save folder delete: {status} {deleted}")
+            check(not (save_one / "newdir").exists(), "save folder removed")
+            status, deleted, _ = json_request(port, "DELETE", api("file", path_one + "/renamed.txt"), None)
+            check(status == 200 and not (save_one / "renamed.txt").exists(), "save file removed")
+            check((save_one / "data.bin").read_bytes() == b"save-one", "untouched save file preserved")
+            check((save_one / "game.nso").read_bytes() == nso_bytes, "save NSO unchanged")
+
+            # An interrupted upload must leave the previous file and no temp entry.
+            status, _, _ = request(port, "POST", api("upload", path_one + "/interrupt.bin"), body=b"original")
+            check(status == 201, "save interrupt fixture created")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                url = api("upload", path_one + "/interrupt.bin", extra="&overwrite=1")
+                client.sendall((f"POST {url} HTTP/1.1\r\nHost: localhost\r\n"
+                                f"Content-Length: 100\r\nConnection: close\r\n\r\npartial").encode())
+                time.sleep(0.05)
+            for _ in range(50):
+                status, listing, _ = json_request(port, "GET", api("list", path_one))
+                if status == 200:
+                    break
+                time.sleep(0.02)
+            check(status == 200, "save released after interrupted upload")
+            check((save_one / "interrupt.bin").read_bytes() == b"original",
+                  "interrupted upload preserved previous file")
+            check("interrupt.bin" in {e["name"] for e in listing["entries"]}
+                  and not any(e["name"].startswith(".webfile-manager") for e in listing["entries"]),
+                  "interrupted upload left no temp entry")
+
+            status, _, _ = request(port, "POST", api("upload", path_one + "/x.bin"), body=b"\x00" * 256)
+            check(status == 201, "save upload after interruption")
+            expect_bytes(port, api("download", path_one + "/x.bin"), b"\x00" * 256,
+                         "save binary upload readback")
+            check((save_one / "data.bin").read_bytes() == b"save-one", "save data unchanged by failed ops")
+            check((sd_same / "data.bin").read_bytes() == b"sd-same-path", "sd same path unchanged")
+            check(not any((sd_same / n).exists() for n in ("newdir", "renamed.bin"))
+                  and not (root / "data.bin").exists() and not (root / "invalid.bin").exists(),
+                  "save mutations did not fall back to sd")
+        finally:
+            server.stop()
+
+        for scenario in ("open-error", "read-error"):
+            error_server = Server(binary, root, free_port(), {
+                "WEBFILE_SAVE_FIXTURE": scenario, "WEBFILE_SAVE_ROOT": str(save_root)})
+            try:
+                for path in ("/", f"/{SAVE_APP}", path_one):
+                    expect(error_server.port, "GET", api("list", path), 500,
+                           label=f"save failure ({scenario}, {path})")
+            finally:
+                error_server.stop()
+        missing_server = Server(binary, root, free_port(), {
+            "WEBFILE_SAVE_FIXTURE": "mixed", "WEBFILE_SAVE_ROOT": ""})
+        try:
+            for endpoint, path in (
+                ("list", path_one), ("download", path_one + "/data.bin"), ("text", path_one + "/readme.txt"),
+            ):
+                expect(missing_server.port, "GET", api(endpoint, path), 403, label="save mount refused")
+        finally:
+            missing_server.stop()
+    finally:
+        shutil.rmtree(save_root, ignore_errors=True)
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <host_server-binary>", file=sys.stderr)
@@ -700,6 +1044,13 @@ def main():
         (root / "nso").mkdir()
         (root / "nso" / "hello.nso").write_bytes(b"hello-nso")
         (root / "nso" / "notes.txt").write_bytes(b"line one\nline two\n")
+        (root / "nso" / "README").write_bytes(b"SD notes\n")
+        (root / "nso" / "game.nro").write_bytes(b"not a text candidate")
+        (root / "nso" / "settings.ini").write_bytes("[langue]\r\nnom=Français\r\n".encode())
+        (root / "nso" / "unknown.format").write_bytes("\ufeff音楽\t🎵\n".encode())
+        (root / "nso" / ".config").write_bytes(b"a=1\n")
+        (root / "nso" / "empty").write_bytes(b"")
+        (root / "nso" / "split.utf8").write_bytes(b"x" * (256 * 1024 - 2) + "€".encode())
         (root / "nso" / "big.txt").write_bytes(b"0123456789abcdef" * 20000)
         (root / "nso" / "server.Log").write_bytes(b"[INFO] Ready\n")
         good_nso = build_nso(0x200)
@@ -716,6 +1067,7 @@ def main():
         (root / ".webfile-manager").mkdir()
         (root / ".webfile-manager" / "existing.txt").write_bytes(b"server only")
 
+        run_save_diagnostic(binary, root)
         port = free_port()
         launch_port = free_port()
         while launch_port == port:
@@ -724,10 +1076,11 @@ def main():
             binary, root, port, {"WEBFILE_LAUNCH_PORT": str(launch_port)}
         )
         try:
-            run(root, port)
+            run(root, port, server.process.pid)
             run_launches(root, port, launch_port)
         finally:
             server.stop()
+        run_save_volume(binary, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"test_server: ok ({PASSED} checks)")

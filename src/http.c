@@ -109,6 +109,7 @@ bool httpQueryGet(const char* query, const char* key, char* out, size_t cap,
     out[0] = '\0';
 
     const size_t keyLength = strlen(key);
+    bool matched = false;
     const char* cursor = query;
     while (*cursor != '\0') {
         const char* end = strchr(cursor, '&');
@@ -120,8 +121,17 @@ bool httpQueryGet(const char* query, const char* key, char* out, size_t cap,
             equals = end;
         }
         const size_t nameLength = (size_t)(equals - cursor);
+        // Parameter names are literal ASCII. Never overlook an encoded volume
+        // selector and accidentally route an operation to the default SD card.
+        if (memchr(cursor, '%', nameLength) != NULL) {
+            return false;
+        }
         if (nameLength == keyLength &&
             memcmp(cursor, key, keyLength) == 0) {
+            if (matched) {
+                return false;
+            }
+            matched = true;
             const char* value = equals < end ? equals + 1 : end;
             const size_t valueLength = (size_t)(end - value);
             char raw[HTTP_MAX_QUERY_BYTES];
@@ -133,12 +143,11 @@ bool httpQueryGet(const char* query, const char* key, char* out, size_t cap,
             if (!httpUrlDecode(raw, out, cap)) {
                 return false;
             }
-            if (found != NULL) {
-                *found = true;
-            }
-            return true;
         }
         cursor = *end == '&' ? end + 1 : end;
+    }
+    if (found != NULL) {
+        *found = matched;
     }
     return true;
 }

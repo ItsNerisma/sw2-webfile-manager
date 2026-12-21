@@ -17,7 +17,7 @@ typedef struct {
     bool hasFsProcess;
 } ChildSmResult;
 
-// Performs the loader's child SM handshake: registers mig:usr, waits up to
+// Performs the loader's child SM handshake: registers ro:1, waits up to
 // connectTimeoutMs for one AttachSmProxy request, unregisters the name and
 // swaps libnx's sm: session for the received proxy. On failure the original
 // sm: session is left intact so the caller can continue without the proxy.
