@@ -43,7 +43,8 @@
         uploadInput: document.getElementById("upload-input"),
         uploadButton: document.getElementById("upload-button"),
         dropHint: document.getElementById("drop-hint"),
-        dropPath: document.getElementById("drop-path"),
+        dropLabel: document.getElementById("drop-label"),
+        dropFolder: document.getElementById("drop-folder"),
         list: document.getElementById("list"),
         selectAll: document.getElementById("select-all"),
         selection: document.getElementById("selection"),
@@ -187,6 +188,46 @@
         return svg;
     }
 
+    // The console serves plain HTTP, where browsers don't expose navigator.clipboard.
+    function copyText(text) {
+        const focused = document.activeElement;
+        const field = element("textarea", "copy-source");
+        field.value = text;
+        field.readOnly = true;
+        // A modal dialog makes everything outside it impossible to select.
+        (document.querySelector("dialog[open]") || document.body).append(field);
+        field.select();
+        const copied = document.execCommand("copy");
+        field.remove();
+        focused?.focus({ preventScroll: true });
+        return copied;
+    }
+
+    function copyPath(button, path) {
+        if (!copyText(path)) {
+            window.prompt("Copy this path:", path);
+            return;
+        }
+        const use = button.querySelector("use");
+        use.setAttribute("href", "#i-check");
+        button.classList.add("copied");
+        clearTimeout(button.copiedTimer);
+        button.copiedTimer = setTimeout(() => {
+            use.setAttribute("href", "#i-link");
+            button.classList.remove("copied");
+        }, 1500);
+    }
+
+    function copyButton(name, path) {
+        const button = element("button", "quiet copy");
+        button.type = "button";
+        button.title = "Copy path of " + name;
+        button.setAttribute("aria-label", button.title);
+        button.append(icon("link"));
+        button.onclick = () => copyPath(button, path);
+        return button;
+    }
+
     function volumeInfo(volumeId) {
         return state.volumes.find(item => item.id === volumeId) || null;
     }
@@ -196,11 +237,22 @@
         if (volume?.label) return volume.label;
         if (volumeId === "sd") return "SD card";
         if (volumeId === "save") return "Game saves";
+        if (volumeId === "internal") return "Internal (USER)";
+        if (volumeId === "system") return "System (BIS)";
+        if (volumeId === "content-sys") return "Content (System)";
+        if (volumeId === "content-user") return "Content (User)";
         return volumeId;
     }
 
     function isSaveVolume(volumeId) {
         return volumeId === "save";
+    }
+
+    // All read-only filesystem volumes share the chip icon; saves and SD differ.
+    function volumeIconKind(volumeId) {
+        if (volumeId === "save") return "save";
+        if (volumeId === "sd") return "sd";
+        return "internal";
     }
 
     function isSaveIndex() {
@@ -235,7 +287,7 @@
         } catch (_) {
             return { kind: "home" };
         }
-        const match = /^(?:(sd|save):)?(\/.*)$/.exec(decoded);
+        const match = /^(?:(sd|save|internal|system|content-sys|content-user):)?(\/.*)$/.exec(decoded);
         if (!match) return { kind: "home" };
         return { kind: "volume", volumeId: match[1] || "sd", path: match[2] };
     }
@@ -271,7 +323,18 @@
         els.volumeLabel.textContent = volume?.label || volumeLabel(state.volumeId);
         els.meter.hidden = true;
         if (volumeIsReadOnly(state.volumeId)) {
-            els.volume.textContent = volume?.state === "unavailable" ? "Unavailable" : "Read-only";
+            // A read-only volume still reports capacity when the backend has it.
+            if (volume?.state === "ready" && Number.isFinite(volume.freeBytes) &&
+                volume.totalBytes > 0) {
+                els.volume.textContent =
+                    formatBytes(volume.freeBytes) + " free of " + formatBytes(volume.totalBytes) + " · Read-only";
+                const percentFree = Math.min(100, Math.max(0, 100 * volume.freeBytes / volume.totalBytes));
+                els.freeSpace.style.width = percentFree + "%";
+                els.meter.title = percentFree.toFixed(1) + "% free";
+                els.meter.hidden = false;
+            } else {
+                els.volume.textContent = volume?.state === "unavailable" ? "Unavailable" : "Read-only";
+            }
             return;
         }
         if (isSaveVolume(state.volumeId)) {
@@ -314,9 +377,10 @@
         els.rootLink.href = routeHash(volumeId, "/");
         els.rootLink.title = volumeId + ":/";
         els.rootLink.removeAttribute("aria-current");
-        els.rootIcon.setAttribute("class", "icon icon-volume " + (save ? "icon-save" : "icon-sd"));
+        const iconKind = volumeIconKind(volumeId);
+        els.rootIcon.setAttribute("class", "icon icon-volume icon-" + iconKind);
         const use = els.rootIcon.querySelector("use");
-        if (use) use.setAttribute("href", save ? "#i-save" : "#i-sd");
+        if (use) use.setAttribute("href", "#i-" + iconKind);
 
         els.segments.replaceChildren();
         let path = "/";
@@ -357,7 +421,7 @@
         const name = element("a", "entry-name");
         name.href = routeHash(volume.id, "/");
         name.title = "Open " + (volume.label || volumeLabel(volume.id)) + " (" + volume.id + ":/)";
-        name.append(icon(isSaveVolume(volume.id) ? "save" : "sd"),
+        name.append(icon(volumeIconKind(volume.id)),
             element("span", "filename", volume.id + ":/"));
         if (volume.state !== "ready") {
             const stateBadge = element("span", "badge");
@@ -523,9 +587,12 @@
         const properties = document.getElementById("properties");
         properties.replaceChildren();
         function property(label, value) {
-            properties.append(element("dt", "", label), element("dd", "", value));
+            const detail = element("dd", "", value);
+            properties.append(element("dt", "", label), detail);
+            return detail;
         }
-        property("Location", state.volumeId + ":" + state.path);
+        const path = state.volumeId + ":" + joinPath(state.path, entry.name);
+        property("Path", path).append(copyButton(entry.name, path));
         property("Type", entry.type === "dir" ? "Folder" : "File");
         if (entry.type === "file") property("Size", entry.size.toLocaleString("en") + " bytes");
         if (!isSaveVolume(state.volumeId)) {
@@ -653,6 +720,7 @@
             row.append(cell);
         }
         const actions = element("td", "actions");
+        actions.append(copyButton(entry.name, state.volumeId + ":" + joinPath(state.path, entry.name)));
         if (entry.canDownload) actions.append(downloadLink(entry, false));
         const more = element("button", "quiet");
         more.title = "Details and actions for " + entry.name;
@@ -763,7 +831,7 @@
         });
     }
 
-    async function uploadOneWithRetry(volumeId, file, destPath, overwrite, index, total) {
+    async function uploadOneWithRetry(volumeId, file, name, destPath, overwrite, index, total) {
         let allowOverwrite = overwrite;
         for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
@@ -771,20 +839,18 @@
                     const prefix = total > 1 ? "(" + (index + 1) + "/" + total + ") " : "";
                     showProgress(
                         true,
-                        prefix + file.name + ": " + formatBytes(loaded) + " / " + formatBytes(loadedTotal),
+                        prefix + name + ": " + formatBytes(loaded) + " / " + formatBytes(loadedTotal),
                         loadedTotal ? loaded / loadedTotal : 0
                     );
                 });
-                setStatus("Uploaded " + file.name + ".");
-                return;
+                return true;
             } catch (error) {
                 if (!allowOverwrite && error.status === 409 && error.code === "exists" && attempt === 0) {
-                    if (window.confirm('"' + file.name + '" already exists. Replace it?')) {
+                    if (window.confirm('"' + name + '" already exists. Replace it?')) {
                         allowOverwrite = true;
                         continue;
                     }
-                    setStatus("Skipped " + file.name + ".");
-                    return;
+                    return false;
                 }
                 throw error;
             }
@@ -795,12 +861,49 @@
         return state.route === "volume" && !els.uploadButton.disabled && !document.querySelector("dialog[open]");
     }
 
-    async function handleUploads(files) {
-        if (!files.length || !canUpload()) return;
+    function pickedFiles(files) {
+        return { folders: [], files: files.map(file => ({ path: file.name, file })), failures: [] };
+    }
+
+    // List dropped files and folders, each folder before its contents. Paths are relative.
+    async function readDropped(entries) {
+        const found = { folders: [], files: [], failures: [] };
+        async function visit(entry, path) {
+            try {
+                if (entry.isFile) {
+                    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+                    found.files.push({ path, file });
+                    return;
+                }
+                found.folders.push(path);
+                const reader = entry.createReader();
+                // Each call returns only part of a large folder. An empty batch marks the end.
+                for (;;) {
+                    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+                    if (!batch.length) return;
+                    for (const child of batch) await visit(child, path + "/" + child.name);
+                }
+            } catch (_) {
+                found.failures.push(path + ": Cannot read it on this device.");
+            }
+        }
+        for (const entry of entries) await visit(entry, entry.name);
+        return found;
+    }
+
+    async function handleUploads(readItems) {
+        if (!canUpload()) return;
+        // Browsing elsewhere during the upload must not change where files land.
+        const volumeId = state.volumeId;
+        const destination = state.path;
+        const existing = state.entries;
         state.uploading = true;
         updateWriteControls();
         try {
-            await uploadFiles(files);
+            const items = await readItems();
+            if (items.folders.length || items.files.length || items.failures.length) {
+                await uploadItems(volumeId, destination, existing, items);
+            }
         } finally {
             state.uploading = false;
             showProgress(false);
@@ -808,36 +911,77 @@
         }
     }
 
-    async function uploadFiles(files) {
-        const volumeId = state.volumeId;
-        const destination = state.path;
-        const known = new Map(state.entries.map(function (entry) {
-            return [entry.name, entry];
-        }));
-        const failures = [];
-        for (let index = 0; index < files.length; index += 1) {
-            const file = files[index];
-            const destPath = joinPath(destination, file.name);
-            let overwrite = false;
-            const existing = known.get(file.name);
-            if (existing) {
-                if (existing.type !== "file") {
-                    failures.push(file.name + ": Cannot replace a folder.");
-                    continue;
-                }
-                const where = isSaveVolume(volumeId) ? " in this save?" : " on the SD card?";
-                if (!window.confirm('Replace "' + file.name + '"' + where)) {
-                    continue;
-                }
-                overwrite = true;
-            }
+    // Create a folder, or reuse the one already there. Returns the entries it contains.
+    async function ensureFolder(volumeId, path) {
+        try {
+            await fetchJson(apiUrl("/api/folder", { volume: volumeId, path: path }), { method: "POST" });
+            return [];
+        } catch (error) {
+            if (error.code !== "exists") throw error;
+        }
+        // Listing also fails when the existing entry is a file.
+        return (await fetchJson(listUrl(volumeId, path))).entries;
+    }
+
+    function shortList(items, separator) {
+        const shown = items.slice(0, 5);
+        if (items.length > shown.length) shown.push(`and ${items.length - shown.length} more`);
+        return shown.join(separator);
+    }
+
+    async function uploadItems(volumeId, destination, existing, { folders, files, failures }) {
+        // Keys are relative folder paths; "" is the destination. Failed folders have no key.
+        const contents = new Map([["", existing]]);
+        const relativeParent = path => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+        for (const [index, folder] of folders.entries()) {
+            if (!contents.has(relativeParent(folder))) continue;
+            showProgress(true, "Creating folders: " + folder, index / folders.length);
             try {
-                await uploadOneWithRetry(volumeId, file, destPath, overwrite, index, files.length);
+                contents.set(folder, await ensureFolder(volumeId, joinPath(destination, folder)));
             } catch (error) {
-                failures.push(file.name + ": " + error.message);
+                failures.push(folder + ": " + error.message);
             }
         }
-        if (failures.length) setStatus("Upload failed: " + failures.join(" · "), true);
+
+        const ready = [];
+        const conflicts = new Set();
+        for (const item of files) {
+            const siblings = contents.get(relativeParent(item.path));
+            if (!siblings) continue;
+            const current = siblings.find(entry => entry.name === item.file.name);
+            if (current && current.type !== "file") {
+                failures.push(item.path + ": Cannot replace a folder.");
+                continue;
+            }
+            if (current) conflicts.add(item);
+            ready.push(item);
+        }
+        const replace = conflicts.size > 0 && window.confirm(
+            (conflicts.size === 1 ? "Replace this file?" : `Replace these ${conflicts.size} files?`) +
+            "\n\n" + shortList([...conflicts].map(item => item.path), "\n") +
+            (ready.length > conflicts.size ? "\n\nCancel uploads only the other files." : "")
+        );
+        const queue = ready.filter(item => replace || !conflicts.has(item));
+
+        let uploaded = 0;
+        for (const [index, item] of queue.entries()) {
+            const { path, file } = item;
+            try {
+                if (await uploadOneWithRetry(volumeId, file, path, joinPath(destination, path),
+                    conflicts.has(item), index, queue.length)) uploaded += 1;
+            } catch (error) {
+                failures.push(path + ": " + error.message);
+            }
+        }
+        if (failures.length) {
+            setStatus("Upload failed: " + shortList(failures, " · "), true);
+        } else if (queue.length === 1 && uploaded) {
+            setStatus("Uploaded " + queue[0].path + ".");
+        } else if (folders.length && !files.length) {
+            setStatus("Folders created. There were no files to upload.");
+        } else if (uploaded) {
+            setStatus(`Uploaded ${uploaded} file${uploaded === 1 ? "" : "s"}.`);
+        }
         await refresh();
     }
 
@@ -1198,6 +1342,8 @@
     document.getElementById("move-cancel").onclick = () => els.picker.close();
     document.getElementById("cancel").onclick = () => els.edit.close("cancel");
     document.getElementById("viewer-close").onclick = () => els.viewer.close();
+    const copyFolder = document.getElementById("copy-path");
+    copyFolder.onclick = () => copyPath(copyFolder, state.volumeId + ":" + state.path);
     els.uploadButton.onclick = () => els.uploadInput.click();
     els.up.addEventListener("click", function () {
         if (state.route !== "volume") return;
@@ -1216,7 +1362,7 @@
     els.uploadInput.addEventListener("change", async function () {
         const files = Array.from(els.uploadInput.files || []);
         els.uploadInput.value = "";
-        await handleUploads(files);
+        await handleUploads(() => pickedFiles(files));
     });
     // Cancel file drops even outside writable folders so the browser won't open the file.
     window.addEventListener("dragover", event => {
@@ -1225,7 +1371,12 @@
         const allowed = canUpload();
         event.dataTransfer.dropEffect = allowed ? "copy" : "none";
         if (allowed && els.dropHint.hidden) {
-            els.dropPath.textContent = state.volumeId + ":" + state.path;
+            // Folders look like files until the drop, and some browsers hide the count.
+            const count = event.dataTransfer.items.length;
+            const what = count ? count + (count === 1 ? " item" : " items") : "files";
+            els.dropLabel.textContent = "Drop to upload " + what + " to";
+            els.dropFolder.textContent = state.path.split("/").filter(Boolean).pop()
+                || volumeLabel(state.volumeId);
         }
         els.dropHint.hidden = !allowed;
     });
@@ -1238,11 +1389,10 @@
         if (!transfer.types.includes("Files")) return;
         event.preventDefault();
         if (!canUpload()) return;
-        if (Array.from(transfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
-            setStatus("Drop files only, not folders.", true);
-            return;
-        }
-        handleUploads(Array.from(transfer.files));
+        // The browser clears the transfer when this handler returns, so take the entries now.
+        const entries = Array.from(transfer.items, item => item.webkitGetAsEntry?.()).filter(Boolean);
+        const files = Array.from(transfer.files);
+        handleUploads(() => entries.length ? readDropped(entries) : pickedFiles(files));
     });
     els.segments.addEventListener("scroll", () => {
         els.segments.classList.toggle("scrolled", els.segments.scrollLeft > 0);

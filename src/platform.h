@@ -50,18 +50,33 @@ uint32_t platLastRaw(void);
 
 typedef struct PlatSaveReader PlatSaveReader;
 
+// Save data types the browser handles, matching FsSaveDataType numeric values
+// so the console backend can pass them straight into a save-data attribute.
+// Account saves are per-user and read-write; the others are per-application
+// and exposed read-only (they hold opaque application data).
+enum {
+    PLAT_SAVE_ACCOUNT = 1,
+    PLAT_SAVE_BCAT    = 2,
+    PLAT_SAVE_DEVICE  = 3,
+    PLAT_SAVE_CACHE   = 5,
+};
+
 typedef struct {
     bool primaryUserAccount;
+    uint8_t saveType;       // One of PLAT_SAVE_*.
     uint64_t saveDataId;
     uint64_t applicationId;
-    uint64_t uid[2];
+    uint64_t uid[2];        // Zero for every non-Account type.
     uint64_t imageBytes;
-    uint16_t index;
+    uint16_t index;         // SaveDataIndex; distinguishes Cache storages.
 } PlatSaveInfo;
 
 // Metadata only. A successful read with count == 0 ends the enumeration.
 #define PLAT_SAVE_BATCH 8
+// Opens an Account enumeration (primary, User space). Kept for the diagnostic.
 PlatStatus platSaveReaderOpen(PlatSaveReader** out);
+// Opens an enumeration filtered to one PLAT_SAVE_* type in User space.
+PlatStatus platSaveReaderOpenType(PlatSaveReader** out, uint8_t saveType);
 PlatStatus platSaveReaderRead(PlatSaveReader* reader,
                               PlatSaveInfo entries[PLAT_SAVE_BATCH], size_t* count);
 void platSaveReaderClose(PlatSaveReader* reader);
@@ -99,6 +114,30 @@ PlatStatus platSaveSessionRename(PlatSaveSession* session, const char* from,
                                  const char* to);
 PlatStatus platSaveSessionCommit(PlatSaveSession* session);
 void platSaveSessionClose(PlatSaveSession* session);
+
+// Read-only filesystem volumes the console exposes to a loader child. Each owns
+// one private FsFileSystem handle and offers browse, stat, read and capacity
+// only: no create, write, delete, rename, flush or commit path is reachable, so
+// a raw write to NAND-managed data cannot originate here. A handle, once open,
+// lives until platFsExit and is never lent to another provider. Reading these
+// is a measured-safe operation (loader research FSDUMP-01/03/05); console
+// qualification of these opens from this NSO is still pending.
+typedef enum {
+    PLAT_ROFS_USER = 0,       // FsBisPartitionId_User (30): the USER partition.
+    PLAT_ROFS_SYSTEM,         // FsBisPartitionId_System (31): the System partition.
+    PLAT_ROFS_CONTENT_SYSTEM, // FsContentStorageId_System (0): system NCA storage.
+    PLAT_ROFS_CONTENT_USER,   // FsContentStorageId_User (1): user NCA storage.
+    PLAT_ROFS_COUNT,
+} PlatRoVolume;
+
+bool platRoOpen(PlatRoVolume vol, uint32_t* outRaw);
+bool platRoIsOpen(PlatRoVolume vol);
+PlatStatus platRoStat(PlatRoVolume vol, const char* path, PlatStat* out);
+PlatStatus platRoDirVisit(PlatRoVolume vol, const char* path,
+                          PlatDirVisitor visit, void* context);
+PlatStatus platRoOpenRead(PlatRoVolume vol, const char* path, PlatFile** out);
+PlatStatus platRoSpace(PlatRoVolume vol, const char* path, int64_t* outFree,
+                       int64_t* outTotal);
 
 PlatStatus platFileOpenRead(const char* path, PlatFile** out);
 // Creates (or replaces) path with a preallocated size when the backend needs

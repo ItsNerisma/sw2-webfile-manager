@@ -828,10 +828,17 @@ def run_save_volume(binary, root):
             check(status == 200 and payload is not None, "save volumes status")
             volumes = {v["id"]: v for v in payload["volumes"]}
             sd, save = volumes["sd"], volumes["save"]
-            check(len(payload["volumes"]) == 2 and set(volumes) == {"sd", "save"}, f"volume ids: {payload['volumes']}")
+            read_only_ids = {"internal", "system", "content-sys", "content-user"}
+            check(len(payload["volumes"]) == 6 and set(volumes) == {"sd", "save"} | read_only_ids,
+                  f"volume ids: {payload['volumes']}")
             check(sd["label"] == "SD card" and sd["state"] == "ready" and sd["writable"]
                   and sd["totalBytes"] >= sd["freeBytes"], f"sd volume unchanged: {sd}")
             check(save == {"id": "save", "label": "Game saves", "state": "ready", "writable": True}, "save volume")
+            # No read-only roots configured here: they list but report unavailable.
+            for ro_id in read_only_ids:
+                ro = volumes[ro_id]
+                check(ro["writable"] is False and ro["state"] == "unavailable"
+                      and "freeBytes" not in ro, f"{ro_id} volume unavailable: {ro}")
             check_read_only(save_listing("/", [SAVE_APP], "save root")[SAVE_APP], "save application read-only")
             profiles = save_listing(f"/{SAVE_APP}", [SAVE_UID_ONE, SAVE_UID_TWO], "save profiles")
             for name, entry in profiles.items():
@@ -1034,6 +1041,204 @@ def run_save_volume(binary, root):
         shutil.rmtree(save_root, ignore_errors=True)
 
 
+def run_other_saves(binary, root):
+    # One application exposing an Account save (read-write) plus the read-only
+    # per-application types: BCAT, Device and Cache. The fixture keys each by
+    # the saveDataId the "types" scenario assigns.
+    save_root = Path(tempfile.mkdtemp(prefix="webfile-othersave-"))
+    try:
+        account = save_root / "abcdef0000000000"
+        bcat = save_root / "abcdef0000000001"
+        device = save_root / "abcdef0000000002"
+        cache = save_root / "abcdef0000000003"
+        for folder in (account, bcat, device, cache):
+            folder.mkdir()
+        (account / "readme.txt").write_bytes(b"account note\n")
+        (bcat / "delivery.bin").write_bytes(b"bcat-data")
+        (device / "device.sav").write_bytes(b"device-data")
+        (cache / "cache.dat").write_bytes(b"cache-data")
+
+        def api(endpoint, path, extra=""):
+            return f"/api/{endpoint}?path={quote(path)}&volume=save{extra}"
+
+        env = {"WEBFILE_SAVE_FIXTURE": "types", "WEBFILE_SAVE_ROOT": str(save_root)}
+        server = Server(binary, root, free_port(), env)
+        try:
+            port = server.port
+
+            # The application lists once even though it has four save containers.
+            status, listing, _ = json_request(port, "GET", api("list", "/"))
+            check(status == 200 and [e["name"] for e in listing["entries"]] == [SAVE_APP],
+                  f"other-saves app index: {status} {listing}")
+
+            status, listing, _ = json_request(port, "GET", api("list", f"/{SAVE_APP}"))
+            names = sorted(e["name"] for e in listing["entries"])
+            check(status == 200 and names == sorted([SAVE_UID_ONE, "bcat", "device", "cache-0"]),
+                  f"other-saves containers: {status} {names}")
+
+            # The Account container stays read-write; the others are read-only.
+            status, acc, _ = json_request(port, "GET", api("list", f"/{SAVE_APP}/{SAVE_UID_ONE}"))
+            check(status == 200 and acc["canCreate"] is True,
+                  f"account container writable: {acc}")
+
+            for container, filename, payload in (
+                ("bcat", "delivery.bin", b"bcat-data"),
+                ("device", "device.sav", b"device-data"),
+                ("cache-0", "cache.dat", b"cache-data"),
+            ):
+                base = f"/{SAVE_APP}/{container}"
+                status, body, _ = json_request(port, "GET", api("list", base))
+                entry = {e["name"]: e for e in body["entries"]}.get(filename)
+                check(status == 200 and body["canCreate"] is False and body["canWrite"] is False
+                      and entry and entry["canWrite"] is False and entry["canDownload"] is True
+                      and entry["canLaunch"] is False,
+                      f"{container} read-only listing: {status} {body}")
+                got, _, data = request(port, "GET", api("download", f"{base}/{filename}"))
+                check(got == 200 and data == payload, f"{container} download: {got} {data!r}")
+
+                # Every write to a read-only container is refused.
+                for method, endpoint, extra, reqbody in (
+                    ("POST", "upload", "", b"x"),
+                    ("POST", "folder", "", None),
+                    ("DELETE", "file", "", None),
+                    ("POST", "rename", f"&to={quote(base + '/renamed')}", None),
+                ):
+                    code, payload_json, _ = json_request(
+                        port, method, api(endpoint, f"{base}/{filename}", extra), reqbody)
+                    check(code == 403, f"{container} {endpoint} refused: {code} {payload_json}")
+        finally:
+            server.stop()
+    finally:
+        shutil.rmtree(save_root, ignore_errors=True)
+
+
+def run_internal_volume(binary, root):
+    internal_root = Path(tempfile.mkdtemp(prefix="webfile-internal-"))
+    try:
+        # Mimic the USER partition layout the console exposes read-only.
+        (internal_root / "Contents" / "registered").mkdir(parents=True)
+        (internal_root / "Contents" / "registered" / "0.nca").write_bytes(b"\x00raw-nca")
+        (internal_root / "save").mkdir()
+        (internal_root / "save" / "8000000000000000").write_bytes(b"\x01raw-save")
+        (internal_root / "saveMeta").mkdir()
+        (internal_root / "PRF2SAFE.RCV").write_bytes(b"recovery")
+        (internal_root / "boot.bin").write_bytes(b"\x02\x03raw")
+        (internal_root / "readme.txt").write_bytes(b"user note\n")
+        # A directory named like an SD-hidden path proves no SD hiding applies.
+        (internal_root / "Nintendo").mkdir()
+        (internal_root / "Nintendo" / "inside.bin").write_bytes(b"still visible")
+
+        def api(endpoint, path, extra=""):
+            return f"/api/{endpoint}?path={quote(path)}&volume=internal{extra}"
+
+        env = {"WEBFILE_INTERNAL_ROOT": str(internal_root)}
+        server = Server(binary, root, free_port(), env)
+        try:
+            port = server.port
+
+            status, payload, _ = json_request(port, "GET", "/api/volumes")
+            internal = {v["id"]: v for v in payload["volumes"]}["internal"]
+            check(status == 200 and internal["state"] == "ready"
+                  and internal["writable"] is False
+                  and internal["totalBytes"] >= internal["freeBytes"] > 0,
+                  f"internal volume ready with capacity: {internal}")
+
+            status, listing, _ = json_request(port, "GET", api("list", "/"))
+            names = {e["name"]: e for e in listing["entries"]}
+            check(status == 200 and listing["volumeId"] == "internal"
+                  and listing["canCreate"] is False and listing["canWrite"] is False,
+                  f"internal root read-only: {status} {listing}")
+            check(set(names) == {"Contents", "save", "saveMeta", "PRF2SAFE.RCV",
+                                 "boot.bin", "readme.txt", "Nintendo"},
+                  f"internal root lists the whole tree: {sorted(names)}")
+            for name, entry in names.items():
+                is_dir = entry["type"] == "dir"
+                check(entry["canWrite"] is False and entry["canLaunch"] is False
+                      and entry["canDownload"] is (not is_dir),
+                      f"internal entry {name} read-only: {entry}")
+            check(names["readme.txt"]["canView"] is True, "internal text preview offered")
+            check(names["boot.bin"]["canView"] is False, "internal binary not previewable")
+
+            # The whole tree is reachable, including a dir named like SD-hidden data.
+            status, nested, _ = json_request(port, "GET", api("list", "/Nintendo"))
+            check(status == 200 and [e["name"] for e in nested["entries"]] == ["inside.bin"],
+                  f"internal exposes Nintendo children: {status} {nested}")
+
+            status, _, data = request(port, "GET", api("download", "/Contents/registered/0.nca"))
+            check(status == 200 and data == b"\x00raw-nca", f"internal download raw bytes: {status}")
+            status, _, data = request(port, "GET", api("text", "/readme.txt"))
+            check(status == 200 and data == b"user note\n", f"internal text preview: {status}")
+
+            # Every mutating path and launch is refused at the volume boundary.
+            for method, endpoint, body in (
+                ("POST", "upload", b"x"), ("POST", "folder", None),
+                ("POST", "rename", None), ("POST", "move", None),
+                ("POST", "launch", None), ("DELETE", "file", None),
+            ):
+                got, payload, _ = json_request(port, method, api(endpoint, "/readme.txt"), body)
+                check(got == 403 and payload and payload["error"]["code"] == "read_only",
+                      f"internal {endpoint} refused: {got} {payload}")
+        finally:
+            server.stop()
+    finally:
+        shutil.rmtree(internal_root, ignore_errors=True)
+
+
+def run_readonly_extras(binary, root):
+    # The System (BIS 31) and the two content-storage volumes share the internal
+    # volume's read-only code path; check each is listed, read-only and refuses
+    # writes. Fixture layout mirrors what the console exposes.
+    roots = {
+        "system": (Path(tempfile.mkdtemp(prefix="webfile-system-")), "WEBFILE_SYSTEM_ROOT"),
+        "content-sys": (Path(tempfile.mkdtemp(prefix="webfile-csys-")), "WEBFILE_CONTENT_SYS_ROOT"),
+        "content-user": (Path(tempfile.mkdtemp(prefix="webfile-cuser-")), "WEBFILE_CONTENT_USER_ROOT"),
+    }
+    try:
+        (roots["system"][0] / "Contents").mkdir()
+        (roots["system"][0] / "Contents" / "ticket.bin").write_bytes(b"\x00system-raw")
+        (roots["content-sys"][0] / "registered").mkdir()
+        (roots["content-sys"][0] / "registered" / "a.nca").write_bytes(b"\x00csys-nca")
+        (roots["content-user"][0] / "registered").mkdir()
+        (roots["content-user"][0] / "registered" / "b.nca").write_bytes(b"\x00cuser-nca")
+
+        env = {var: str(path) for path, var in roots.values()}
+        server = Server(binary, root, free_port(), env)
+        try:
+            port = server.port
+            status, payload, _ = json_request(port, "GET", "/api/volumes")
+            vols = {v["id"]: v for v in payload["volumes"]}
+            fixtures = {
+                "system": ("/Contents/ticket.bin", b"\x00system-raw", "Contents"),
+                "content-sys": ("/registered/a.nca", b"\x00csys-nca", "registered"),
+                "content-user": ("/registered/b.nca", b"\x00cuser-nca", "registered"),
+            }
+            for vol_id, (file_path, payload_bytes, top) in fixtures.items():
+                def api(endpoint, path, extra=""):
+                    return f"/api/{endpoint}?path={quote(path)}&volume={vol_id}{extra}"
+
+                check(vols[vol_id]["state"] == "ready" and vols[vol_id]["writable"] is False,
+                      f"{vol_id} ready read-only: {vols[vol_id]}")
+                st, listing, _ = json_request(port, "GET", api("list", "/"))
+                check(st == 200 and listing["volumeId"] == vol_id
+                      and listing["canCreate"] is False
+                      and top in {e["name"] for e in listing["entries"]},
+                      f"{vol_id} root listing: {st} {listing}")
+                got, _, data = request(port, "GET", api("download", file_path))
+                check(got == 200 and data == payload_bytes, f"{vol_id} download: {got} {data!r}")
+                for method, endpoint, body in (
+                    ("POST", "upload", b"x"), ("POST", "folder", None),
+                    ("DELETE", "file", None), ("POST", "launch", None),
+                ):
+                    code, perr, _ = json_request(port, method, api(endpoint, file_path), body)
+                    check(code == 403 and perr["error"]["code"] == "read_only",
+                          f"{vol_id} {endpoint} refused: {code} {perr}")
+        finally:
+            server.stop()
+    finally:
+        for path, _ in roots.values():
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <host_server-binary>", file=sys.stderr)
@@ -1081,6 +1286,9 @@ def main():
         finally:
             server.stop()
         run_save_volume(binary, root)
+        run_other_saves(binary, root)
+        run_internal_volume(binary, root)
+        run_readonly_extras(binary, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"test_server: ok ({PASSED} checks)")

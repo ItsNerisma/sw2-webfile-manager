@@ -27,12 +27,94 @@ static bool reservedName(const char* path) {
            strcmp(base, ".webfile-manager.backup") == 0;
 }
 
+// The second path component names the container. An Account profile is a
+// 32-hex user id; the read-only per-application types use the fixed names
+// "bcat", "device" and "cache-<index>". Only Account containers are writable.
+static const char* secondComponent(const char* path, size_t* lengthOut) {
+    if (path == NULL || path[0] != '/') {
+        return NULL;
+    }
+    const char* first = strchr(path + 1, '/');
+    if (first == NULL) {
+        return NULL;
+    }
+    const char* second = first + 1;
+    size_t length = 0;
+    while (second[length] != '\0' && second[length] != '/') {
+        length++;
+    }
+    if (length == 0) {
+        return NULL;
+    }
+    *lengthOut = length;
+    return second;
+}
+
+static bool secondIsAccountProfile(const char* path) {
+    size_t length = 0;
+    const char* second = secondComponent(path, &length);
+    if (second == NULL || length != 32) {
+        return false;
+    }
+    for (size_t i = 0; i < 32; i++) {
+        const char c = second[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Formats the container name an enumerated save is reached through.
+static void saveContainerName(const PlatSaveInfo* info, char* out, size_t cap) {
+    switch (info->saveType) {
+    case PLAT_SAVE_BCAT:
+        snprintf(out, cap, "bcat");
+        break;
+    case PLAT_SAVE_DEVICE:
+        snprintf(out, cap, "device");
+        break;
+    case PLAT_SAVE_CACHE:
+        snprintf(out, cap, "cache-%u", (unsigned)info->index);
+        break;
+    case PLAT_SAVE_ACCOUNT:
+    default:
+        snprintf(out, cap, "%016llx%016llx", (unsigned long long)info->uid[0],
+                 (unsigned long long)info->uid[1]);
+        break;
+    }
+}
+
+// Narrows enumeration to the type a path's container names, or 0 to scan every
+// type (the storage root and an application directory list all containers).
+static uint8_t wantedTypeForPath(const char* path) {
+    size_t length = 0;
+    const char* second = secondComponent(path, &length);
+    if (second == NULL) {
+        return 0;
+    }
+    if (length == 4 && strncmp(second, "bcat", 4) == 0) {
+        return PLAT_SAVE_BCAT;
+    }
+    if (length == 6 && strncmp(second, "device", 6) == 0) {
+        return PLAT_SAVE_DEVICE;
+    }
+    if (length >= 7 && strncmp(second, "cache-", 6) == 0) {
+        return PLAT_SAVE_CACHE;
+    }
+    if (secondIsAccountProfile(path)) {
+        return PLAT_SAVE_ACCOUNT;
+    }
+    return 0;
+}
+
 bool saveCanCreateIn(const char* path) {
-    return path != NULL && componentCount(path) >= 2;
+    return path != NULL && componentCount(path) >= 2 && secondIsAccountProfile(path);
 }
 
 bool saveCanWritePath(const char* path) {
-    return path != NULL && componentCount(path) >= 3 && !reservedName(path);
+    return path != NULL && componentCount(path) >= 3 && secondIsAccountProfile(path) &&
+           !reservedName(path);
 }
 
 bool saveCanDownload(const char* path) {
@@ -64,11 +146,23 @@ bool saveSameContainer(const char* first, const char* second) {
            (second[secondLength] == '\0' || second[secondLength] == '/');
 }
 
-PlatStatus saveEnumerate(unsigned limit, SaveVisitor visit, void* context,
-                         SaveScan* scan) {
-    *scan = (SaveScan){0};
+static bool saveIsValid(const PlatSaveInfo* info) {
+    if (info->applicationId == 0) {
+        return false;
+    }
+    if (info->saveType == PLAT_SAVE_ACCOUNT) {
+        return info->primaryUserAccount && !(info->uid[0] == 0 && info->uid[1] == 0);
+    }
+    return info->saveType == PLAT_SAVE_BCAT || info->saveType == PLAT_SAVE_DEVICE ||
+           info->saveType == PLAT_SAVE_CACHE;
+}
+
+// Enumerates one save-data type, accumulating into scan. The scanned budget is
+// shared, so several passes together never examine more than limit entries.
+static PlatStatus enumerateOneType(uint8_t saveType, unsigned limit,
+                                   SaveVisitor visit, void* context, SaveScan* scan) {
     PlatSaveReader* reader = NULL;
-    PlatStatus status = platSaveReaderOpen(&reader);
+    PlatStatus status = platSaveReaderOpenType(&reader, saveType);
     if (status != PLAT_OK) {
         scan->openResult = platLastRaw();
         return status;
@@ -78,7 +172,9 @@ PlatStatus saveEnumerate(unsigned limit, SaveVisitor visit, void* context,
         size_t received = 0;
         status = platSaveReaderRead(reader, batch, &received);
         if (status != PLAT_OK || received == 0) {
-            scan->readResult = status == PLAT_OK ? 0 : platLastRaw();
+            if (status != PLAT_OK) {
+                scan->readResult = platLastRaw();
+            }
             break;
         }
         for (size_t i = 0; i < received; i++) {
@@ -87,16 +183,45 @@ PlatStatus saveEnumerate(unsigned limit, SaveVisitor visit, void* context,
                 break;
             }
             scan->scanned++;
-            const PlatSaveInfo* info = &batch[i];
-            if (!info->primaryUserAccount || info->applicationId == 0 ||
-                (info->uid[0] == 0 && info->uid[1] == 0)) {
+            if (!saveIsValid(&batch[i])) {
                 continue;
             }
-            visit(info, scan->count, context);
+            visit(&batch[i], scan->count, context);
             scan->count++;
         }
     }
     platSaveReaderClose(reader);
+    return status;
+}
+
+PlatStatus saveEnumerate(unsigned limit, SaveVisitor visit, void* context,
+                         SaveScan* scan) {
+    // The diagnostic is Account-only, so its output is unchanged.
+    *scan = (SaveScan){0};
+    return enumerateOneType(PLAT_SAVE_ACCOUNT, limit, visit, context, scan);
+}
+
+// Enumerates every type a path can reach: one type for a container path, all
+// four at the storage root and application level.
+static PlatStatus enumerateForPath(const char* path, unsigned limit,
+                                   SaveVisitor visit, void* context, SaveScan* scan) {
+    *scan = (SaveScan){0};
+    static const uint8_t types[] = {PLAT_SAVE_ACCOUNT, PLAT_SAVE_BCAT,
+                                    PLAT_SAVE_DEVICE, PLAT_SAVE_CACHE};
+    const uint8_t only = wantedTypeForPath(path);
+    PlatStatus status = PLAT_OK;
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        if (only != 0 && types[t] != only) {
+            continue;
+        }
+        const PlatStatus one = enumerateOneType(types[t], limit, visit, context, scan);
+        if (one != PLAT_OK) {
+            status = one;
+        }
+        if (scan->truncated) {
+            break;
+        }
+    }
     return status;
 }
 
@@ -124,20 +249,21 @@ static void matchSave(const PlatSaveInfo* info, unsigned index, void* context) {
     if (strncmp(name, game, 16) != 0) {
         return;
     }
-    char profile[33];
-    snprintf(profile, sizeof(profile), "%016llx%016llx",
-             (unsigned long long)info->uid[0], (unsigned long long)info->uid[1]);
+    // The container is an Account profile id or a per-application type name.
+    char container[40];
+    saveContainerName(info, container, sizeof(container));
+    const size_t containerLen = strlen(container);
     if (name[16] == '\0') {
         lookup->matches++;
         if (lookup->visit != NULL) {
-            lookup->visit(profile, true, 0, lookup->context);
+            lookup->visit(container, true, 0, lookup->context);
         }
         return;
     }
-    if (name[16] != '/' || strncmp(name + 17, profile, 32) != 0) {
+    if (name[16] != '/' || strncmp(name + 17, container, containerLen) != 0) {
         return;
     }
-    const char* suffix = name + 17 + 32;
+    const char* suffix = name + 17 + containerLen;
     if (*suffix == '\0' || *suffix == '/') {
         lookup->matches++;
         lookup->inside = *suffix ? suffix : "/";
@@ -148,7 +274,8 @@ static void matchSave(const PlatSaveInfo* info, unsigned index, void* context) {
 static PlatStatus resolveSave(SaveLookup* lookup, bool* truncated) {
     // Resolve against fresh metadata, never construct mount attributes from a URL.
     SaveScan scan;
-    PlatStatus status = saveEnumerate(SAVE_SCAN_LIMIT, matchSave, lookup, &scan);
+    PlatStatus status =
+        enumerateForPath(lookup->path, SAVE_SCAN_LIMIT, matchSave, lookup, &scan);
     if (status != PLAT_OK) {
         return status;
     }

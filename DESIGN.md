@@ -63,9 +63,13 @@ No console interaction was performed while writing this design.
   satisfies all observed FS permission gates, both per command and per storage
   selector. This is not a runtime measurement of our child, but the design must
   assume **FS permissions are not a safety barrier**. Policy enforcement lives
-  in the manager. Only the USER partition is opened, through a dedicated
-  read-only provider that owns the handle; other partitions, raw storage and
-  generic content mounts are never opened.
+  in the manager. The read-only filesystem volumes — USER (BIS 30), System
+  (BIS 31) and the System/User content storages — are each opened through a
+  dedicated read-only provider that owns the handle and defines no write call.
+  Reading them is measured-safe (loader research FSDUMP-01/03/05: opened,
+  listed and read on a clean `fsp-srv` session with no NAND write). Raw block
+  storage (`fsOpenBisStorage`), System0, calibration, boot and package2
+  partitions, RomFS, game-card and host mounts are never opened.
 - **Inferred/unknown:** local static reports disagree on whether the FS backend
   processes requests strictly sequentially or with several workers. The design
   does not rely on either behavior; all FS work is bounded in small chunks.
@@ -102,23 +106,33 @@ No console interaction was performed while writing this design.
   enabled only after its Switch 2 container behavior is reviewed.
 - Keep the SD card ordinary homebrew files editable. Reserve the protected
   names, the `Nintendo` read-only view and one opaque staging directory.
-- The initial build registers the SD card volume, a read-only `internal`
-  volume for the whole USER partition, and a dedicated virtual `save` volume
-  with writable entries inside each save.
-  It opens no other internal partition, raw storage, content storage or RomFS
+- The build registers the SD card volume, a dedicated virtual `save` volume
+  with writable entries inside each save, and a family of read-only filesystem
+  volumes: `internal` (USER, BIS 30), `system` (System, BIS 31), `content-sys`
+  (`OpenContentStorageFileSystem(System)`) and `content-user`
+  (`OpenContentStorageFileSystem(User)`). It opens no raw block storage, no
+  System0, calibration, boot or package2 partition, no RomFS, game-card or host
   mount, and no dedicated internal Album view.
-- The `internal` provider opens only `FsBisPartitionId_User` (30). It exposes
-  only browse, download, stat and capacity; every mutation, folder creation,
-  upload, rename, deletion and copy destination on `internal` is refused at the
-  volume capability boundary before any filesystem write call. It holds the
-  only `FsFileSystem` handle for USER and never lends it to another provider.
-- The `save` provider exposes Account game saves only, in `User` and (after
-  qualification) `SdUser`. Allow export and write as soon as the read-write open
-  succeeds and ownership checks pass. Replacement must use a temporary file and
-  a required commit; a failed commit is a failed operation. System, BCAT, device,
-  cache and temporary saves stay excluded. Writes to game save contents go
-  through `save`, never through raw `internal:/save`. A dedicated read-only
-  Album view is deferred and added only if G6 succeeds.
+- The read-only filesystem provider is shared: one private `FsFileSystem` handle
+  per volume, exposing only browse, download, stat and capacity. It defines no
+  write, create, delete, rename, flush or commit call, and every mutation,
+  folder creation, upload, rename, deletion and copy destination is refused at
+  the volume capability boundary before any filesystem call. Each handle stays
+  private to the provider. Reading these volumes is measured-safe (FSDUMP
+  research); opening them from this NSO is still pending console qualification
+  (gate G9 for USER; the System and content-storage opens extend it).
+- The `save` provider exposes game saves in `User` space (and, after
+  qualification, `SdUser`). Account saves are read-write: allow export and write
+  as soon as the read-write open succeeds and ownership checks pass. Replacement
+  must use a temporary file and a required commit; a failed commit is a failed
+  operation. The per-application BCAT, Device and Cache saves are also listed,
+  but read-only: they are reached through fixed container names (`bcat`,
+  `device`, `cache-<index>`) beside the Account profile ids, opened with
+  `fsOpenReadOnlySaveDataFileSystem`, and every write is refused because only a
+  32-hex Account profile container is writable. System and temporary saves stay
+  excluded. Writes to game save contents go through `save`, never through raw
+  `internal:/save`. A dedicated read-only Album view is deferred and added only
+  if G6 succeeds.
 - Embed all HTML, CSS, JavaScript and icons in the NSO. The UI must not depend
   on HTTPS-only browser APIs.
 
@@ -309,10 +323,11 @@ The browser builds its virtual root from `GET /api/volumes`. The `save` volume s
   content and save managers that own those trees. The save API already gives
   scoped write access to the files inside one game save, which is the intended
   way to manage save data without granting general internal storage writes.
-- `SYSTEM`, `SAFE`, boot, package2, calibration (`PRODINFO`/`PRODINFOF`),
-  System0 and other BIS partitions are never opened. `fsOpenBisStorage`,
-  content storage mounts, RomFS mounts, game-card filesystems and host mounts
-  are not used.
+- The System partition (BIS 31) and the System/User content storages are opened
+  the same way, read-only, as sibling volumes (`system`, `content-sys`,
+  `content-user`). `SAFE`, boot, package2, calibration (`PRODINFO`/`PRODINFOF`)
+  and System0 are never opened. `fsOpenBisStorage` (raw block storage), RomFS
+  mounts, game-card filesystems and host mounts are not used.
 - Opening the USER handle for reading does not write by itself, but
   `fsOpenBisFileSystem` has no read-only variant. G9 checks the mount, capacity
   and read path, and the code audit checks that no mutation call is reachable

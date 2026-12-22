@@ -6,7 +6,7 @@
 
 #include "assets.h"
 #include "http.h"
-#include "log.h"
+#include "sw2log.h"
 #include "platform.h"
 #include "policy.h"
 #include "saves.h"
@@ -95,9 +95,52 @@ typedef struct {
     int64_t size;
 } ListEntry;
 
+typedef enum {
+    VOL_SD = 0,
+    VOL_SAVE,
+    // Read-only filesystem volumes, each backed by a PlatRoVolume.
+    VOL_INTERNAL,
+    VOL_SYSTEM,
+    VOL_CONTENT_SYS,
+    VOL_CONTENT_USER,
+} Volume;
+
+typedef struct {
+    const char* id;
+    const char* label;
+} RoVolumeInfo;
+
+// Indexed by PlatRoVolume. The order and names the UI and routes use.
+static const RoVolumeInfo g_roVolumeInfo[PLAT_ROFS_COUNT] = {
+    [PLAT_ROFS_USER] = {"internal", "Internal (USER)"},
+    [PLAT_ROFS_SYSTEM] = {"system", "System (BIS)"},
+    [PLAT_ROFS_CONTENT_SYSTEM] = {"content-sys", "Content (System)"},
+    [PLAT_ROFS_CONTENT_USER] = {"content-user", "Content (User)"},
+};
+
+static bool volumeIsRoFs(Volume vol) {
+    return vol == VOL_INTERNAL || vol == VOL_SYSTEM || vol == VOL_CONTENT_SYS ||
+           vol == VOL_CONTENT_USER;
+}
+
+static PlatRoVolume roVolumeOf(Volume vol) {
+    switch (vol) {
+    case VOL_SYSTEM:
+        return PLAT_ROFS_SYSTEM;
+    case VOL_CONTENT_SYS:
+        return PLAT_ROFS_CONTENT_SYSTEM;
+    case VOL_CONTENT_USER:
+        return PLAT_ROFS_CONTENT_USER;
+    case VOL_INTERNAL:
+    default:
+        return PLAT_ROFS_USER;
+    }
+}
+
 typedef struct {
     const char* dir;
     bool save;
+    Volume vol;
     ListEntry* items;
     size_t count;
     bool truncated;
@@ -129,6 +172,10 @@ static uint32_t g_listenFailures = 0;
 static uint32_t g_sdOpenRc = 0;
 static bool g_sdOpenAttempted = false;
 static uint64_t g_lastSdOpenAttemptMs = 0;
+static uint32_t g_roOpenRc[PLAT_ROFS_COUNT];
+static bool g_roOpenAttempted[PLAT_ROFS_COUNT];
+static uint64_t g_lastRoOpenAttemptMs[PLAT_ROFS_COUNT];
+static uint32_t g_loggedRoOpenRc[PLAT_ROFS_COUNT];
 static bool g_stagingRecovered = false;
 static uint64_t g_bootMs = 0;
 static uint64_t g_requests = 0;
@@ -447,6 +494,46 @@ static bool sdEnsureOpen(void) {
     return opened;
 }
 
+// Opens a read-only filesystem volume on demand, with the same retry spacing as
+// the SD card so an unavailable partition is distinguished from a transient
+// failure rather than retried on every request.
+static bool roEnsureOpen(PlatRoVolume vol) {
+    if (platRoIsOpen(vol)) {
+        return true;
+    }
+    const uint64_t now = platNowMs();
+    if (g_roOpenAttempted[vol] &&
+        now - g_lastRoOpenAttemptMs[vol] < SD_OPEN_RETRY_MS) {
+        return false;
+    }
+    g_roOpenAttempted[vol] = true;
+    g_lastRoOpenAttemptMs[vol] = now;
+    uint32_t raw = 0;
+    const bool opened = platRoOpen(vol, &raw);
+    g_roOpenRc[vol] = opened ? 0 : raw;
+    if (opened) {
+        if (g_loggedRoOpenRc[vol] != 0) {
+            g_loggedRoOpenRc[vol] = 0;
+            logLine("webfile: %s opened", g_roVolumeInfo[vol].id);
+        }
+    } else if (raw != g_loggedRoOpenRc[vol]) {
+        g_loggedRoOpenRc[vol] = raw;
+        logLine("webfile: %s open failed rc=0x%08x", g_roVolumeInfo[vol].id,
+                (unsigned)raw);
+    }
+    return opened;
+}
+
+static const char* volumeIdString(Volume vol) {
+    if (vol == VOL_SAVE) {
+        return "save";
+    }
+    if (volumeIsRoFs(vol)) {
+        return g_roVolumeInfo[roVolumeOf(vol)].id;
+    }
+    return "sd";
+}
+
 static void connectionReset(Connection* connection) {
     if (connection->state == CONN_FREE) {
         return;
@@ -647,8 +734,50 @@ static void handleVolumes(Connection* connection) {
     }
     if (ok) {
         ok = httpBufAppendFormat(&body,
-            "},{\"id\":\"save\",\"label\":\"Game saves\",\"state\":\"%s\",\"writable\":true}]}",
+            "},{\"id\":\"save\",\"label\":\"Game saves\",\"state\":\"%s\",\"writable\":true}",
             g_fsInitRc == 0 ? "ready" : "unavailable");
+    }
+
+    // Read-only filesystem volumes. Capacity is reported like the SD card when
+    // the backend has it, but none is ever writable.
+    for (int roVol = 0; ok && roVol < PLAT_ROFS_COUNT; roVol++) {
+        (void)roEnsureOpen(roVol);
+        const bool roOpen = platRoIsOpen(roVol);
+        int64_t roFree = 0;
+        int64_t roTotal = 0;
+        PlatStatus roSpaceStatus = PLAT_UNAVAILABLE;
+        if (roOpen) {
+            roSpaceStatus = platRoSpace(roVol, "/", &roFree, &roTotal);
+        }
+        const bool roReady = roOpen && roSpaceStatus == PLAT_OK;
+        const char* roState = !roOpen ? "unavailable"
+                              : (roReady ? "ready" : "capacity_unavailable");
+        ok = httpBufAppendString(&body, ",{\"id\":") &&
+             httpBufAppendJsonString(&body, g_roVolumeInfo[roVol].id) &&
+             httpBufAppendString(&body, ",\"label\":") &&
+             httpBufAppendJsonString(&body, g_roVolumeInfo[roVol].label) &&
+             httpBufAppendString(&body, ",\"state\":") &&
+             httpBufAppendJsonString(&body, roState) &&
+             httpBufAppendString(&body, ",\"writable\":false");
+        if (ok && roReady) {
+            ok = httpBufAppendFormat(&body,
+                                     ",\"freeBytes\":%lld,\"totalBytes\":%lld",
+                                     (long long)roFree, (long long)roTotal);
+        }
+        if (ok) {
+            const uint32_t raw = !roOpen ? g_roOpenRc[roVol]
+                                         : (roReady ? 0 : platLastRaw());
+            if (raw != 0) {
+                ok = httpBufAppendFormat(&body, ",\"result\":\"0x%x\"",
+                                         (unsigned)raw);
+            }
+        }
+        if (ok) {
+            ok = httpBufAppendString(&body, "}");
+        }
+    }
+    if (ok) {
+        ok = httpBufAppendString(&body, "]}");
     }
     if (!ok) {
         httpBufFree(&body);
@@ -671,7 +800,9 @@ static bool collectEntry(const char* name, bool isDir, int64_t size,
     if (!policyJoin(collector->dir, name, child, sizeof(child))) {
         return true;
     }
-    if (!collector->save && policyIsHidden(child)) {
+    // Hidden paths (staging dir, console-managed Nintendo data) are an SD
+    // policy. The internal volume exposes its whole tree; saves are virtual.
+    if (collector->vol == VOL_SD && policyIsHidden(child)) {
         return true;
     }
     if (collector->save && isDir && strchr(collector->dir + 1, '/') == NULL) {
@@ -751,10 +882,17 @@ static void sendSaveError(Connection* connection, PlatStatus status) {
     }
 }
 
-static void handleList(Connection* connection, bool save) {
-    if (!save && !sdEnsureOpen()) {
+static void handleList(Connection* connection, Volume vol) {
+    const bool save = vol == VOL_SAVE;
+    if (vol == VOL_SD && !sdEnsureOpen()) {
         sendErrorJsonRaw(connection, 503, "sd_unavailable",
                          "The SD card is not available.", g_sdOpenRc);
+        return;
+    }
+    if (volumeIsRoFs(vol) && !roEnsureOpen(roVolumeOf(vol))) {
+        sendErrorJsonRaw(connection, 503, "volume_unavailable",
+                         "This volume is not available.",
+                         g_roOpenRc[roVolumeOf(vol)]);
         return;
     }
     char path[POLICY_PATH_MAX];
@@ -764,12 +902,14 @@ static void handleList(Connection* connection, bool save) {
         return;
     }
     if (!save) {
-        if (policyIsHidden(path)) {
+        if (vol == VOL_SD && policyIsHidden(path)) {
             sendError(connection, 404, "not_found", "No such directory.");
             return;
         }
         PlatStat stat;
-        PlatStatus status = platStat(path, &stat);
+        PlatStatus status = volumeIsRoFs(vol)
+                                ? platRoStat(roVolumeOf(vol), path, &stat)
+                                : platStat(path, &stat);
         if (status == PLAT_NOT_FOUND) {
             sendError(connection, 404, "not_found", "No such directory.");
             return;
@@ -796,9 +936,12 @@ static void handleList(Connection* connection, bool save) {
     collector.dir = path;
     collector.items = items;
     collector.save = save;
+    collector.vol = vol;
     bool scanTruncated = false;
-    PlatStatus status = save ? saveList(path, collectEntry, &collector, &scanTruncated)
-                             : platDirVisit(path, collectEntry, &collector);
+    PlatStatus status =
+        vol == VOL_SAVE   ? saveList(path, collectEntry, &collector, &scanTruncated)
+        : volumeIsRoFs(vol) ? platRoDirVisit(roVolumeOf(vol), path, collectEntry, &collector)
+                            : platDirVisit(path, collectEntry, &collector);
     if (status != PLAT_OK) {
         free(items);
         if (save) {
@@ -812,10 +955,14 @@ static void handleList(Connection* connection, bool save) {
 
     HttpBuffer body;
     httpBufInit(&body);
-    const bool canCreate = save ? saveCanCreateIn(path) : policyCanCreateIn(path);
-    const bool canWrite = save ? saveCanWritePath(path) : policyCanWrite(path);
+    const bool canCreate = volumeIsRoFs(vol) ? false
+                           : save            ? saveCanCreateIn(path)
+                                             : policyCanCreateIn(path);
+    const bool canWrite = volumeIsRoFs(vol) ? false
+                          : save            ? saveCanWritePath(path)
+                                            : policyCanWrite(path);
     bool ok =
-        httpBufAppendFormat(&body, "{\"volumeId\":\"%s\",\"path\":", save ? "save" : "sd") &&
+        httpBufAppendFormat(&body, "{\"volumeId\":\"%s\",\"path\":", volumeIdString(vol)) &&
         httpBufAppendJsonString(&body, path) &&
         httpBufAppendFormat(&body, ",\"canCreate\":%s,\"canWrite\":%s,",
                             jsonBool(canCreate), jsonBool(canWrite)) &&
@@ -827,18 +974,24 @@ static void handleList(Connection* connection, bool save) {
         if (!policyJoin(path, entry->name, child, sizeof(child))) {
             continue;
         }
-        const bool entryCanWrite =
-            save ? saveCanWritePath(child) : policyCanWrite(child);
+        const bool entryCanWrite = volumeIsRoFs(vol) ? false
+                                   : save            ? saveCanWritePath(child)
+                                                     : policyCanWrite(child);
+        // A read-only filesystem volume is browse-only, so every file is
+        // downloadable as raw bytes; nothing from it is ever launchable.
         const bool canDownload =
-            !entry->isDir && (save ? saveCanDownload(child) : policyCanDownload(child));
+            !entry->isDir && (volumeIsRoFs(vol) ? true
+                              : save            ? saveCanDownload(child)
+                                                : policyCanDownload(child));
         const bool canView = canDownload && policyCanViewText(child);
-        const bool canLaunch = !save && !entry->isDir && policyCanLaunchNso(child);
+        const bool canLaunch =
+            vol == VOL_SD && !entry->isDir && policyCanLaunchNso(child);
         if (!firstEntry) {
             ok = httpBufAppendString(&body, ",");
         }
         if (ok) {
-            const PlatFileTimes times = save ? (PlatFileTimes){-1, -1, -1}
-                                             : platFileTimes(child);
+            const PlatFileTimes times = vol == VOL_SD ? platFileTimes(child)
+                                                      : (PlatFileTimes){-1, -1, -1};
             ok = httpBufAppendString(&body, "{\"name\":") &&
                  httpBufAppendJsonString(&body, entry->name) &&
                  httpBufAppendFormat(
@@ -887,13 +1040,14 @@ static void sanitizeAsciiFilename(const char* name, char* out,
 
 static void sendText(Connection* connection, PlatFile* file, int64_t size);
 
-static void handleFileRead(Connection* connection, bool save, bool preview) {
+static void handleFileRead(Connection* connection, Volume vol, bool preview) {
+    const bool save = vol == VOL_SAVE;
     char path[POLICY_PATH_MAX];
     if (!requirePathParam(&connection->request, path, sizeof(path))) {
         sendError(connection, 400, "invalid_path", "Missing or invalid path.");
         return;
     }
-    if (!save && policyIsHidden(path)) {
+    if (vol == VOL_SD && policyIsHidden(path)) {
         sendError(connection, 404, "not_found", "No such file.");
         return;
     }
@@ -902,7 +1056,7 @@ static void handleFileRead(Connection* connection, bool save, bool preview) {
                   "Text preview is not available for this file.");
         return;
     }
-    if (!save && !policyCanDownload(path)) {
+    if (vol == VOL_SD && !policyCanDownload(path)) {
         sendError(connection, 403, "download_forbidden", "This location is browse-only.");
         return;
     }
@@ -921,20 +1075,30 @@ static void handleFileRead(Connection* connection, bool save, bool preview) {
         // A slow client must not keep an exclusive save mount indefinitely.
         connection->saveDeadlineMs = platNowMs() + SAVE_MOUNT_TIMEOUT_MS;
     } else {
-        if (!sdEnsureOpen()) {
+        const bool roFs = volumeIsRoFs(vol);
+        if (roFs) {
+            if (!roEnsureOpen(roVolumeOf(vol))) {
+                sendErrorJsonRaw(connection, 503, "volume_unavailable",
+                                 "This volume is not available.",
+                                 g_roOpenRc[roVolumeOf(vol)]);
+                return;
+            }
+        } else if (!sdEnsureOpen()) {
             sendErrorJsonRaw(connection, 503, "sd_unavailable",
                              "The SD card is not available.", g_sdOpenRc);
             return;
         }
         PlatStat stat;
-        PlatStatus status = platStat(path, &stat);
+        PlatStatus status = roFs ? platRoStat(roVolumeOf(vol), path, &stat)
+                                 : platStat(path, &stat);
         if (status == PLAT_OK && stat.isDir) {
             sendError(connection, 400, "is_directory", "Path is a directory.");
             return;
         }
         if (status == PLAT_OK) {
             size = stat.size;
-            status = platFileOpenRead(path, &file);
+            status = roFs ? platRoOpenRead(roVolumeOf(vol), path, &file)
+                          : platFileOpenRead(path, &file);
         }
         if (status == PLAT_NOT_FOUND) {
             sendError(connection, 404, "not_found", "No such file.");
@@ -2407,12 +2571,45 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
     // Never pass a request for a different volume to a legacy SD handler.
     char volume[16];
     bool hasVolume = false;
-    if (!httpQueryGet(request->query, "volume", volume, sizeof(volume), &hasVolume) ||
-        (hasVolume && strcmp(volume, "sd") != 0 && strcmp(volume, "save") != 0)) {
+    if (!httpQueryGet(request->query, "volume", volume, sizeof(volume), &hasVolume)) {
         sendError(connection, 400, "invalid_volume", "Invalid storage location.");
         return;
     }
-    const bool save = hasVolume && strcmp(volume, "save") == 0;
+    Volume vol = VOL_SD;
+    // A missing selector keeps old SD links and the hot reload client working.
+    bool volumeKnown = !hasVolume;
+    if (hasVolume) {
+        if (strcmp(volume, "sd") == 0) {
+            vol = VOL_SD;
+            volumeKnown = true;
+        } else if (strcmp(volume, "save") == 0) {
+            vol = VOL_SAVE;
+            volumeKnown = true;
+        } else {
+            for (int roVol = 0; roVol < PLAT_ROFS_COUNT; roVol++) {
+                if (strcmp(volume, g_roVolumeInfo[roVol].id) == 0) {
+                    // Map the PlatRoVolume back to its Volume.
+                    vol = (Volume)(VOL_INTERNAL + roVol);
+                    volumeKnown = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!volumeKnown) {
+        sendError(connection, 400, "invalid_volume", "Invalid storage location.");
+        return;
+    }
+    const bool save = vol == VOL_SAVE;
+    // A read-only filesystem volume refuses every mutating request and the
+    // launch path at the volume boundary, before any filesystem call, so no
+    // write can reach the partition regardless of the backend handle.
+    if (volumeIsRoFs(vol) &&
+        (index == EP_UPLOAD || index == EP_FOLDER || index == EP_RENAME ||
+         index == EP_MOVE || index == EP_FILE || index == EP_LAUNCH)) {
+        sendError(connection, 403, "read_only", "This location is read-only.");
+        return;
+    }
     if (save) {
         if (index == EP_LAUNCH) {
             sendError(connection, 403, "launch_forbidden",
@@ -2472,11 +2669,11 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
         handleSaveDiagnostic(connection);
         break;
     case EP_LIST:
-        handleList(connection, save);
+        handleList(connection, vol);
         break;
     case EP_DOWNLOAD:
     case EP_TEXT:
-        handleFileRead(connection, save, index == EP_TEXT);
+        handleFileRead(connection, vol, index == EP_TEXT);
         break;
     case EP_UPLOAD:
         handleUpload(connection, headerBytes, save);

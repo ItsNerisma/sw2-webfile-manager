@@ -9,7 +9,7 @@
 #include <switch/services/bsd.h>
 #include <switch/services/nifm.h>
 
-#include "log.h"
+#include "sw2log.h"
 
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT 0x80
@@ -24,6 +24,8 @@ typedef struct PlatFile {
 
 static FsFileSystem g_sd;
 static bool g_sdOpen = false;
+static FsFileSystem g_roFs[PLAT_ROFS_COUNT];
+static bool g_roOpen[PLAT_ROFS_COUNT];
 static uint32_t g_lastRaw = 0;
 
 // Same shape as the loader's measured configuration: the libounce default
@@ -73,8 +75,18 @@ bool platFsInit(uint32_t* outRaw) {
     return R_SUCCEEDED(rc);
 }
 
+static void roCloseAll(void) {
+    for (int vol = 0; vol < PLAT_ROFS_COUNT; vol++) {
+        if (g_roOpen[vol]) {
+            fsFsClose(&g_roFs[vol]);
+            g_roOpen[vol] = false;
+        }
+    }
+}
+
 void platFsExit(void) {
     platSdClose();
+    roCloseAll();
     fsExit();
 }
 
@@ -142,12 +154,13 @@ struct PlatSaveReader {
     FsSaveDataInfoReader reader;
 };
 
-PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+PlatStatus platSaveReaderOpenType(PlatSaveReader** out, uint8_t saveType) {
     g_lastRaw = 0;
     const FsSaveDataFilter filter = {
         .filter_by_save_data_type = true,
+        // Account, Bcat, Device and Cache saves are all Primary rank.
         .save_data_rank = FsSaveDataRank_Primary,
-        .attr.save_data_type = FsSaveDataType_Account,
+        .attr.save_data_type = saveType,
     };
     PlatSaveReader* reader = malloc(sizeof(*reader));
     if (reader == NULL) {
@@ -161,6 +174,10 @@ PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
     }
     *out = reader;
     return PLAT_OK;
+}
+
+PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+    return platSaveReaderOpenType(out, FsSaveDataType_Account);
 }
 
 PlatStatus platSaveReaderRead(PlatSaveReader* reader,
@@ -183,6 +200,7 @@ PlatStatus platSaveReaderRead(PlatSaveReader* reader,
                                   info->save_data_type == FsSaveDataType_Account &&
                                   info->save_data_rank == FsSaveDataRank_Primary &&
                                   info->system_save_data_id == 0,
+            .saveType = info->save_data_type,
             .saveDataId = info->save_data_id,
             .applicationId = info->application_id,
             .uid = {info->uid.uid[0], info->uid.uid[1]},
@@ -351,6 +369,8 @@ PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
     return openRead(&g_sd, path, out);
 }
 
+// A read-write session is only ever opened for a primary Account save. Bcat,
+// Device and Cache saves hold opaque application data and are read-only.
 static PlatStatus openAccountSave(const PlatSaveInfo* info, bool writable,
                                   FsFileSystem* fs) {
     g_lastRaw = 0;
@@ -370,6 +390,42 @@ static PlatStatus openAccountSave(const PlatSaveInfo* info, bool writable,
         : fsOpenReadOnlySaveDataFileSystem(fs, FsSaveDataSpaceId_User, &attr));
 }
 
+// Opens any supported save read-only. Account saves carry a user id; Bcat,
+// Device and Cache saves are per-application, with no user, and Cache is keyed
+// by its index. A type outside the supported set is refused.
+static PlatStatus openSaveForRead(const PlatSaveInfo* info, FsFileSystem* fs) {
+    g_lastRaw = 0;
+    if (info->applicationId == 0) {
+        return PLAT_DENIED;
+    }
+    FsSaveDataAttribute attr = {.application_id = info->applicationId};
+    switch (info->saveType) {
+    case PLAT_SAVE_ACCOUNT:
+        if (info->uid[0] == 0 && info->uid[1] == 0) {
+            return PLAT_DENIED;
+        }
+        attr.uid.uid[0] = info->uid[0];
+        attr.uid.uid[1] = info->uid[1];
+        attr.save_data_type = FsSaveDataType_Account;
+        attr.save_data_rank = FsSaveDataRank_Primary;
+        attr.save_data_index = info->index;
+        break;
+    case PLAT_SAVE_BCAT:
+        attr.save_data_type = FsSaveDataType_Bcat;
+        break;
+    case PLAT_SAVE_DEVICE:
+        attr.save_data_type = FsSaveDataType_Device;
+        break;
+    case PLAT_SAVE_CACHE:
+        attr.save_data_type = FsSaveDataType_Cache;
+        attr.save_data_index = info->index;
+        break;
+    default:
+        return PLAT_DENIED;
+    }
+    return fsStatus(fsOpenReadOnlySaveDataFileSystem(fs, FsSaveDataSpaceId_User, &attr));
+}
+
 struct PlatSaveSession {
     FsFileSystem fs;
 };
@@ -377,7 +433,7 @@ struct PlatSaveSession {
 PlatStatus platSaveDirVisit(const PlatSaveInfo* info, const char* path,
                             PlatDirVisitor visit, void* context) {
     FsFileSystem fs;
-    PlatStatus status = openAccountSave(info, false, &fs);
+    PlatStatus status = openSaveForRead(info, &fs);
     if (status == PLAT_OK) {
         status = visitDirectory(&fs, path, visit, context);
         fsFsClose(&fs);
@@ -391,7 +447,7 @@ PlatStatus platSaveOpenRead(const PlatSaveInfo* info, const char* path,
     if (fs == NULL) {
         return PLAT_UNAVAILABLE;
     }
-    PlatStatus status = openAccountSave(info, false, fs);
+    PlatStatus status = openSaveForRead(info, fs);
     if (status != PLAT_OK) {
         free(fs);
         return status;
@@ -447,13 +503,108 @@ static PlatStatus statWithin(FsFileSystem* fs, const char* path, PlatStat* out) 
 
 PlatStatus platSaveStat(const PlatSaveInfo* info, const char* path, PlatStat* out) {
     FsFileSystem fs;
-    PlatStatus status = openAccountSave(info, false, &fs);
+    PlatStatus status = openSaveForRead(info, &fs);
     if (status != PLAT_OK) {
         return status;
     }
     status = statWithin(&fs, path, out);
     fsFsClose(&fs);
     return status;
+}
+
+// Opens the backing filesystem for a read-only volume. BIS has no read-only
+// mount variant, so read-only is a property of this provider's interface (no
+// mutation call is ever made on the handle), not of the mount. System0
+// (content 3, BIS 36) is deliberately never opened; the loader research
+// measured it refused anyway.
+static Result openRoBacking(PlatRoVolume vol, FsFileSystem* out) {
+    switch (vol) {
+    case PLAT_ROFS_USER:
+        return fsOpenBisFileSystem(out, FsBisPartitionId_User, "");
+    case PLAT_ROFS_SYSTEM:
+        return fsOpenBisFileSystem(out, FsBisPartitionId_System, "");
+    case PLAT_ROFS_CONTENT_SYSTEM:
+        return fsOpenContentStorageFileSystem(out, FsContentStorageId_System);
+    case PLAT_ROFS_CONTENT_USER:
+        return fsOpenContentStorageFileSystem(out, FsContentStorageId_User);
+    default:
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+}
+
+bool platRoOpen(PlatRoVolume vol, uint32_t* outRaw) {
+    if (vol < 0 || vol >= PLAT_ROFS_COUNT) {
+        if (outRaw != NULL) {
+            *outRaw = 0;
+        }
+        return false;
+    }
+    if (g_roOpen[vol]) {
+        if (outRaw != NULL) {
+            *outRaw = 0;
+        }
+        return true;
+    }
+    const Result rc = openRoBacking(vol, &g_roFs[vol]);
+    g_lastRaw = (uint32_t)rc;
+    if (outRaw != NULL) {
+        *outRaw = (uint32_t)rc;
+    }
+    if (R_FAILED(rc)) {
+        return false;
+    }
+    g_roOpen[vol] = true;
+    return true;
+}
+
+bool platRoIsOpen(PlatRoVolume vol) {
+    return vol >= 0 && vol < PLAT_ROFS_COUNT && g_roOpen[vol];
+}
+
+PlatStatus platRoStat(PlatRoVolume vol, const char* path, PlatStat* out) {
+    if (!platRoIsOpen(vol)) {
+        return PLAT_UNAVAILABLE;
+    }
+    return statWithin(&g_roFs[vol], path, out);
+}
+
+PlatStatus platRoDirVisit(PlatRoVolume vol, const char* path,
+                          PlatDirVisitor visit, void* context) {
+    if (!platRoIsOpen(vol)) {
+        return PLAT_UNAVAILABLE;
+    }
+    return visitDirectory(&g_roFs[vol], path, visit, context);
+}
+
+PlatStatus platRoOpenRead(PlatRoVolume vol, const char* path, PlatFile** out) {
+    if (!platRoIsOpen(vol)) {
+        return PLAT_UNAVAILABLE;
+    }
+    return openRead(&g_roFs[vol], path, out);
+}
+
+PlatStatus platRoSpace(PlatRoVolume vol, const char* path, int64_t* outFree,
+                       int64_t* outTotal) {
+    if (!platRoIsOpen(vol)) {
+        return PLAT_UNAVAILABLE;
+    }
+    char fsPath[FS_MAX_PATH];
+    if (outFree == NULL || outTotal == NULL || !copyFsPath(fsPath, path)) {
+        return PLAT_INVALID;
+    }
+    s64 freeSpace = 0;
+    Result rc = fsFsGetFreeSpace(&g_roFs[vol], fsPath, &freeSpace);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    s64 totalSpace = 0;
+    rc = fsFsGetTotalSpace(&g_roFs[vol], fsPath, &totalSpace);
+    if (R_FAILED(rc)) {
+        return fsStatus(rc);
+    }
+    *outFree = (int64_t)freeSpace;
+    *outTotal = (int64_t)totalSpace;
+    return PLAT_OK;
 }
 
 PlatStatus platSaveSessionOpen(const PlatSaveInfo* info, PlatSaveSession** out) {

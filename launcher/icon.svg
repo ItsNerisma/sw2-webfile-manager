@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>WebFile Manager</title>
+  <defs>
+    <linearGradient id="background" x2="0.36" y2="1">
+      <stop stop-color="#ff463d"/>
+      <stop offset=".58" stop-color="#ed061e"/>
+      <stop offset="1" stop-color="#c40024"/>
+    </linearGradient>
+    <linearGradient id="lining" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".62" stop-color="#ffb1b8"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".6" stop-color="#fffdfd"/>
+      <stop offset="1" stop-color="#ffe9ec"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <path id="folder" d="M38 76Q38 58 56 58H96Q104 58 110 64L120 74Q124 78 132 78H200Q218 78 218 96V182Q218 200 200 200H56Q38 200 38 182Z"/>
+  </defs>
+  <rect width="256" height="256" fill="url(#background)"/>
+  <g transform="rotate(-6 128 128)">
+    <use href="#folder" y="10" fill="#80001c" opacity=".55" filter="url(#shadow)"/>
+    <use href="#folder" fill="url(#lining)"/>
+    <rect x="48" y="85" width="160" height="60" rx="10" fill="#c50428"/>
+    <g fill="#fff">
+      <circle cx="61" cy="96" r="3.5"/>
+      <circle cx="73" cy="96" r="3.5"/>
+      <circle cx="85" cy="96" r="3.5"/>
+    </g>
+    <rect x="35" y="107" width="186" height="96" rx="18" fill="#ffc4cb"/>
+    <rect x="35" y="106" width="186" height="94" rx="18" fill="url(#paper)"/>
+    <g stroke="#e60020" stroke-width="12" stroke-linecap="round" fill="none">
+      <path d="M89 142a57 57 0 0 1 78 0"/>
+      <path d="M104 158a35 35 0 0 1 48 0"/>
+    </g>
+    <circle cx="128" cy="173" r="8" fill="#e60020"/>
+  </g>
+</svg>

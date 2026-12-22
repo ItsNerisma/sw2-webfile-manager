@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const usage = 'Usage: npm run hotreload -- <console-ip> [--pid <confirmed-manager-pid>]';
-const autostart = '/nso/sw2-webfile-manager.nso';
+const autostart = '/switch/sw2-webfile-manager/sw2-webfile-manager.nso';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function validPid(pid) {

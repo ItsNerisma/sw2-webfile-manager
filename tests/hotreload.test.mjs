@@ -5,7 +5,7 @@ import { hotreload } from '../tools/hotreload.mjs';
 const image = Buffer.alloc(512);
 image.write('NSO0');
 const host = '127.0.0.1';
-const autostart = '/nso/sw2-webfile-manager.nso';
+const autostart = '/switch/sw2-webfile-manager/sw2-webfile-manager.nso';
 
 function simulate(t, options = {}) {
     const events = [];

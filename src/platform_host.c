@@ -28,25 +28,37 @@ typedef struct PlatFile {
 
 static char g_root[4096] = "";
 static bool g_rootPresent = false;
+// Simulated read-only volumes, one directory per PlatRoVolume. Read-only in the
+// adapter: only the platRo* browse/read/space functions touch them, and no
+// mutation helper does.
+static char g_roRoot[PLAT_ROFS_COUNT][4096];
 static uint32_t g_lastRaw = 0;
 
-void platHostSetRoot(const char* root) {
+static void setRoot(char* slot, size_t slotCap, const char* root) {
     if (root == NULL) {
-        g_root[0] = '\0';
+        slot[0] = '\0';
         return;
     }
-    snprintf(g_root, sizeof(g_root), "%s", root);
-    size_t length = strlen(g_root);
-    while (length > 1 && g_root[length - 1] == '/') {
-        g_root[--length] = '\0';
+    snprintf(slot, slotCap, "%s", root);
+    size_t length = strlen(slot);
+    while (length > 1 && slot[length - 1] == '/') {
+        slot[--length] = '\0';
     }
 }
 
-static bool translatePath(const char* path, char* out, size_t cap) {
-    if (path == NULL || path[0] != '/') {
-        return false;
+void platHostSetRoVolumeRoot(int vol, const char* root) {
+    if (vol >= 0 && vol < PLAT_ROFS_COUNT) {
+        setRoot(g_roRoot[vol], sizeof(g_roRoot[vol]), root);
     }
-    if (g_root[0] == '\0') {
+}
+
+void platHostSetRoot(const char* root) {
+    setRoot(g_root, sizeof(g_root), root);
+}
+
+static bool translateUnder(const char* base, const char* path, char* out,
+                           size_t cap) {
+    if (path == NULL || path[0] != '/' || base[0] == '\0') {
         return false;
     }
     // Reject any dot-dot component even though policy already validates.
@@ -59,11 +71,15 @@ static bool translatePath(const char* path, char* out, size_t cap) {
         cursor++;
     }
     const int written =
-        snprintf(out, cap, "%s%s", g_root, strcmp(path, "/") == 0 ? "" : path);
+        snprintf(out, cap, "%s%s", base, strcmp(path, "/") == 0 ? "" : path);
     if (written < 0 || (size_t)written >= cap) {
         return false;
     }
     return true;
+}
+
+static bool translatePath(const char* path, char* out, size_t cap) {
+    return translateUnder(g_root, path, out, cap);
 }
 
 static PlatStatus errnoStatus(void) {
@@ -116,12 +132,15 @@ void platFsExit(void) {
 }
 
 // Synthetic metadata for the host integration tests, independent of the SD root.
+// A reader is filtered to one save-data type, like the console backend; the
+// enumerator opens one reader per type it wants.
 struct PlatSaveReader {
     const char* scenario;
+    uint8_t filterType;
     size_t position;
 };
 
-PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+static PlatStatus openReader(PlatSaveReader** out, uint8_t filterType) {
     g_lastRaw = 0;
     const char* scenario = getenv("WEBFILE_SAVE_FIXTURE");
     if (scenario != NULL && strcmp(scenario, "open-error") == 0) {
@@ -133,40 +152,95 @@ PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
         return PLAT_UNAVAILABLE;
     }
     reader->scenario = scenario != NULL ? scenario : "empty";
+    reader->filterType = filterType;
     *out = reader;
     return PLAT_OK;
+}
+
+PlatStatus platSaveReaderOpen(PlatSaveReader** out) {
+    return openReader(out, PLAT_SAVE_ACCOUNT);
+}
+
+PlatStatus platSaveReaderOpenType(PlatSaveReader** out, uint8_t saveType) {
+    return openReader(out, saveType);
+}
+
+// Builds every entry a scenario exposes, across all types. The caller filters
+// by the reader's type, so existing Account-only scenarios are unchanged.
+static size_t buildScenario(const char* scenario, PlatSaveInfo* all, size_t cap) {
+    size_t n = 0;
+    const uint64_t app = 0x0100000000000001ULL;
+    const uint64_t base = 0xabcdef0000000000ULL;
+    if (strcmp(scenario, "mixed") == 0) {
+        for (size_t i = 0; i < 5 && n < cap; i++) {
+            all[n++] = (PlatSaveInfo){
+                .primaryUserAccount = i != 1,
+                .saveType = PLAT_SAVE_ACCOUNT,
+                .applicationId = i == 2 ? 0 : app,
+                .saveDataId = base + i,
+                .uid = {i >= 3 ? 0 : 0xfedcba9876543210ULL, i == 4 ? 1 : 0},
+                .imageBytes = 8192,
+                .index = (uint16_t)i,
+            };
+        }
+    } else if (strcmp(scenario, "exact") == 0 || strcmp(scenario, "many") == 0) {
+        const size_t total = strcmp(scenario, "many") == 0 ? 65 : 64;
+        for (size_t i = 0; i < total && n < cap; i++) {
+            all[n++] = (PlatSaveInfo){
+                .primaryUserAccount = true,
+                .saveType = PLAT_SAVE_ACCOUNT,
+                .applicationId = app,
+                .saveDataId = base + i,
+                .uid = {0xfedcba9876543210ULL, 0},
+                .imageBytes = 8192,
+                .index = (uint16_t)i,
+            };
+        }
+    } else if (strcmp(scenario, "types") == 0) {
+        // One application with an Account save plus one each of the read-only
+        // per-application types. Each has its own saveDataId fixture directory.
+        if (n < cap) all[n++] = (PlatSaveInfo){.primaryUserAccount = true, .saveType = PLAT_SAVE_ACCOUNT,
+            .applicationId = app, .saveDataId = base + 0, .uid = {0xfedcba9876543210ULL, 0}, .imageBytes = 8192};
+        if (n < cap) all[n++] = (PlatSaveInfo){.saveType = PLAT_SAVE_BCAT,
+            .applicationId = app, .saveDataId = base + 1, .imageBytes = 4096};
+        if (n < cap) all[n++] = (PlatSaveInfo){.saveType = PLAT_SAVE_DEVICE,
+            .applicationId = app, .saveDataId = base + 2, .imageBytes = 4096};
+        if (n < cap) all[n++] = (PlatSaveInfo){.saveType = PLAT_SAVE_CACHE,
+            .applicationId = app, .saveDataId = base + 3, .imageBytes = 4096, .index = 0};
+    }
+    return n;
 }
 
 PlatStatus platSaveReaderRead(PlatSaveReader* reader,
                               PlatSaveInfo entries[PLAT_SAVE_BATCH], size_t* count) {
     *count = 0;
-    const bool mixed = strcmp(reader->scenario, "mixed") == 0;
-    const bool fail = strcmp(reader->scenario, "read-error") == 0;
-    if (fail && reader->position != 0) {
-        g_lastRaw = 0x567802;
-        return PLAT_IO_ERROR;
+    if (strcmp(reader->scenario, "read-error") == 0) {
+        if (reader->position != 0) {
+            g_lastRaw = 0x567802;
+            return PLAT_IO_ERROR;
+        }
+        if (reader->filterType == PLAT_SAVE_ACCOUNT) {
+            entries[(*count)++] = (PlatSaveInfo){
+                .primaryUserAccount = true, .saveType = PLAT_SAVE_ACCOUNT,
+                .applicationId = 0x0100000000000001ULL,
+                .saveDataId = 0xabcdef0000000000ULL,
+                .uid = {0xfedcba9876543210ULL, 0}, .imageBytes = 8192};
+        }
+        reader->position = 1;
+        return PLAT_OK;
     }
-    size_t total = 0;
-    if (mixed) {
-        total = 5;
-    } else if (fail) {
-        total = 1;
-    } else if (strcmp(reader->scenario, "exact") == 0) {
-        total = 64;
-    } else if (strcmp(reader->scenario, "many") == 0) {
-        total = 65;
-    }
-    while (reader->position < total && *count < PLAT_SAVE_BATCH) {
-        const size_t i = reader->position++;
-        entries[(*count)++] = (PlatSaveInfo){
-            .primaryUserAccount = !mixed || i != 1,
-            .applicationId = mixed && i == 2 ? 0 : 0x0100000000000001ULL,
-            .saveDataId = 0xabcdef0000000000ULL + i,
-            .uid = {mixed && i >= 3 ? 0 : 0xfedcba9876543210ULL,
-                    mixed && i == 4 ? 1 : 0},
-            .imageBytes = 8192,
-            .index = (uint16_t)i,
-        };
+    PlatSaveInfo all[65];
+    const size_t total = buildScenario(reader->scenario, all, 65);
+    size_t matched = 0;
+    for (size_t i = 0; i < total && *count < PLAT_SAVE_BATCH; i++) {
+        if (all[i].saveType != reader->filterType) {
+            continue;
+        }
+        if (matched++ < reader->position) {
+            continue;
+        }
+        entries[(*count)++] = all[i];
+        reader->position++;
     }
     return PLAT_OK;
 }
@@ -337,6 +411,119 @@ PlatStatus platFileOpenRead(const char* path, PlatFile** out) {
     }
     handle->stream = stream;
     *out = handle;
+    return PLAT_OK;
+}
+
+static const char* roRootFor(PlatRoVolume vol) {
+    if (vol < 0 || vol >= PLAT_ROFS_COUNT || g_roRoot[vol][0] == '\0') {
+        return NULL;
+    }
+    return g_roRoot[vol];
+}
+
+bool platRoOpen(PlatRoVolume vol, uint32_t* outRaw) {
+    struct stat info;
+    const char* base = roRootFor(vol);
+    if (base == NULL || stat(base, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        g_lastRaw = (uint32_t)(errno != 0 ? errno : ENOENT);
+        if (outRaw != NULL) {
+            *outRaw = g_lastRaw;
+        }
+        return false;
+    }
+    if (outRaw != NULL) {
+        *outRaw = 0;
+    }
+    return true;
+}
+
+bool platRoIsOpen(PlatRoVolume vol) {
+    struct stat info;
+    const char* base = roRootFor(vol);
+    return base != NULL && stat(base, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+PlatStatus platRoStat(PlatRoVolume vol, const char* path, PlatStat* out) {
+    const char* base = roRootFor(vol);
+    if (base == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    if (path == NULL || out == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    if (!translateUnder(base, path, full, sizeof(full))) {
+        return PLAT_INVALID;
+    }
+    struct stat info;
+    if (stat(full, &info) != 0) {
+        return errnoStatus();
+    }
+    out->isDir = S_ISDIR(info.st_mode);
+    out->size = out->isDir ? 0 : (int64_t)info.st_size;
+    return PLAT_OK;
+}
+
+PlatStatus platRoDirVisit(PlatRoVolume vol, const char* path,
+                          PlatDirVisitor visit, void* context) {
+    const char* base = roRootFor(vol);
+    if (base == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    char full[4200];
+    if (visit == NULL || !translateUnder(base, path, full, sizeof(full))) {
+        return PLAT_INVALID;
+    }
+    return visitDirectory(full, visit, context);
+}
+
+PlatStatus platRoOpenRead(PlatRoVolume vol, const char* path, PlatFile** out) {
+    const char* base = roRootFor(vol);
+    if (base == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    if (path == NULL || out == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    if (!translateUnder(base, path, full, sizeof(full))) {
+        return PLAT_INVALID;
+    }
+    FILE* stream = fopen(full, "rb");
+    if (stream == NULL) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    PlatFile* handle = malloc(sizeof(*handle));
+    if (handle == NULL) {
+        fclose(stream);
+        return PLAT_IO_ERROR;
+    }
+    handle->stream = stream;
+    *out = handle;
+    return PLAT_OK;
+}
+
+PlatStatus platRoSpace(PlatRoVolume vol, const char* path, int64_t* outFree,
+                       int64_t* outTotal) {
+    const char* base = roRootFor(vol);
+    if (base == NULL) {
+        return PLAT_UNAVAILABLE;
+    }
+    if (path == NULL || outFree == NULL || outTotal == NULL) {
+        return PLAT_INVALID;
+    }
+    char full[4200];
+    if (!translateUnder(base, path, full, sizeof(full))) {
+        return PLAT_INVALID;
+    }
+    struct statvfs info;
+    if (statvfs(full, &info) != 0) {
+        g_lastRaw = (uint32_t)errno;
+        return errnoStatus();
+    }
+    *outFree = (int64_t)info.f_bavail * (int64_t)info.f_frsize;
+    *outTotal = (int64_t)info.f_blocks * (int64_t)info.f_frsize;
     return PLAT_OK;
 }
 

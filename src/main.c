@@ -1,7 +1,7 @@
 #include <switch.h>
 
 #include "child_sm.h"
-#include "log.h"
+#include "sw2log.h"
 #include "platform.h"
 #include "server.h"
 
