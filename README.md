@@ -21,6 +21,13 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) on the console. 
 > [!WARNING]
 > There is no password and no encryption. Anyone on your network can read, change and delete your files, so only use it on a network you trust.
 
+The release has two files, and they go in different folders:
+
+| File | Where to put it on the SD card |
+| --- | --- |
+| `sw2-webfile-manager.nso`, the plugin | `/kaihen/plugins/sw2-webfile-manager/` |
+| `sw2-webfile-manager.nro`, the HOME Menu app (optional) | `/switch/sw2-webfile-manager/` |
+
 1. Download `sw2-webfile-manager.nso` from the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest) and put it in `/kaihen/plugins/sw2-webfile-manager/` on the SD card.
 
 2. Put the SD card back and start kaiHEN. The plugin starts with it.
@@ -128,6 +135,8 @@ To build the HOME Menu NRO:
 ```sh
 make launcher
 ```
+
+The result is `build/sw2-webfile-manager.nro`. Copy it to `/switch/sw2-webfile-manager/` on the SD card, not to the plugins folder.
 
 To test the server on your PC, with a C compiler and Python 3:
 
