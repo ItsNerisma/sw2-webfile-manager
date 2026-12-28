@@ -6,7 +6,7 @@
 
 **Manage your Switch 2 files from any browser on your network**
 
-[Install](#install) · [Everyday use](#everyday-use) · [What you can open](#what-you-can-open) · [Troubleshooting](#troubleshooting) · [Build](#build-from-source)
+[Install](#install) · [HOME Menu](#open-it-from-the-home-menu) · [Everyday use](#everyday-use) · [What you can open](#what-you-can-open) · [Troubleshooting](#troubleshooting) · [Build](#build-from-source)
 
 </div>
 
@@ -33,6 +33,16 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) on the console. 
 
    The IP address is in the console's Internet settings.
 
+## Open it from the HOME Menu
+
+Optional: `sw2-webfile-manager.nro` lets you use the file manager on the console itself, without a phone or computer. It opens the same page on the console's screen.
+
+1. Install the plugin first. The NRO only opens the page, so the plugin must be running on port 7777.
+2. Download `sw2-webfile-manager.nro` from the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest) and put it in `/switch/webfile/` on the SD card.
+3. Add it to the HOME Menu with a tool that turns NRO files into titles, then open **WebFile Manager**.
+
+Close the page to return to the HOME Menu.
+
 ## Everyday use
 
 ### Send files
@@ -58,12 +68,6 @@ Deleting a folder also deletes everything in it, after a confirmation.
 3. Upload, rename, move or delete files as on the SD card.
 
 Each change is written to the save before the page reports success.
-
-### Open it from the HOME Menu
-
-This part is optional. `sw2-webfile-manager.nro`, also in the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest), opens the same page on the console's own screen.
-
-Put it in `/switch/webfile/` on the SD card, then add it to the HOME Menu with a tool that turns NRO files into titles. It only opens the page, so the plugin must already be running on port 7777.
 
 ## What you can open
 
