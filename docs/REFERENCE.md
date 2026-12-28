@@ -1,6 +1,6 @@
 # sw2-webfile-manager: reference
 
-Detailed behavior, HTTP API and update procedure. Start with the
+Detailed behavior, safety rules and update procedure. Start with the
 [README](../README.md) for an overview.
 
 Manage console files from a browser: an HTTP server on the console serves a
@@ -111,20 +111,9 @@ started, the launcher shows the result codes and waits for **B**.
 
 ## HTTP API
 
-| Method and path | Purpose |
-|---|---|
-| `GET /` | Embedded explorer page |
-| `GET /api/health` | Manager PID (`0` if unavailable), startup results, listener state, requests, uptime |
-| `GET /api/volumes` | Storage locations and SD capacity. Individual save access is checked on demand. |
-| `GET /api/saves/diagnostic` | Enumerate primary Account save metadata in the User space. No save files are opened or changed. |
-| `GET /api/list?volume=sd\|save&path=/dir` | Directory listing with per-entry capabilities |
-| `GET /api/download?volume=sd\|save&path=/file` | Download one file |
-| `GET /api/text?volume=sd\|save&path=/file.txt` | Preview UTF-8 text inline (up to 256 KiB) |
-| `POST /api/upload?volume=sd\|save&path=/file&overwrite=0\|1` | Upload raw body (`Content-Length` required) |
-| `POST /api/folder?volume=sd\|save&path=/dir` | Create one folder |
-| `POST /api/rename?volume=sd\|save&path=/old&name=new` | Rename within the same folder |
-| `POST /api/move?volume=sd\|save&path=/old/file&destination=/new` | Move a file or folder to an existing directory in the same volume without replacing anything |
-| `DELETE /api/file?volume=sd\|save&path=/entry` | Delete a file or a folder tree |
+See [HTTP API](API.md) for the endpoints, examples and errors.
+
+### Save access and diagnostics
 
 File operations and reads accept `volume=sd` (the default when omitted) or `volume=save`. Start with `GET /api/list?volume=save&path=/` and use the exact names returned at each level. The first two levels are virtual: 16 lowercase hex digits for the application ID, then 32 for the two profile UID words in SDK order. The server checks the current primary Account saves in User space before each open. It refuses ambiguous matches and will not open a save if enumeration exceeds 512 records. Save writes follow the same rules as SD writes, except that a move must stay inside the same save. The reserved names `.webfile-manager.upload` and `.webfile-manager.backup` cannot be written inside a save.
 
@@ -135,9 +124,6 @@ Each entry contains the application ID, save data ID, both profile UID words in 
 `canView` means the filename allows a preview attempt. Listing a directory does not read file contents. On open, `/api/text` checks only the preview bytes and returns HTTP 403 (`not_text`) for invalid UTF-8 or binary control bytes. The browser then shows file details instead.
 
 The browser sends one request per selected entry. A failed move or deletion does not undo earlier successes. The browser lists failed entries and their errors.
-
-Errors use `{"error":{"code":"...","message":"...","result":"0x..."}}`; the
-`result` field is present when the console filesystem returned a raw code.
 
 ## Running on console
 

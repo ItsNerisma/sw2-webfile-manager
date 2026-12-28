@@ -139,7 +139,8 @@ make test
 
 | Document | What it covers |
 | --- | --- |
-| [Reference](docs/REFERENCE.md) | HTTP API, safety rules, network recovery, logs |
+| [HTTP API](docs/API.md) | Endpoints and `curl` examples, to use the file manager from a script |
+| [Reference](docs/REFERENCE.md) | Safety rules, save access, network recovery, logs |
 | [Specification](SPECIFICATIONS.md) | Goals for V1, including features that do not exist yet |
 | [Design](DESIGN.md) | Technical choices and what remains to be checked |
 
