@@ -6,11 +6,9 @@ import json
 import os
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -110,102 +108,6 @@ def read_raw_response(sock):
     status_line = head.split(b"\r\n", 1)[0]
     status = int(status_line.split()[1])
     return status, head, body
-
-
-FRAME_BYTES = 12
-
-
-def build_cnl1_response(status, text):
-    payload = text.encode("utf-8") if isinstance(text, str) else text
-    return struct.pack("<4sHHI", b"CNL1", status, 0, len(payload)) + payload
-
-
-def build_nso(size=0x200):
-    image = bytearray(size)
-    image[0:4] = b"NSO0"
-    struct.pack_into("<I", image, 0x0C, 0)
-    struct.pack_into("<I", image, 0x10, 0x100)
-    struct.pack_into("<I", image, 0x18, size - 0x100)
-    for offset in range(0x100, size):
-        image[offset] = (offset * 7) & 0xFF
-    return bytes(image)
-
-
-class FakeLoader:
-    def __init__(self, port=0):
-        self.lock = threading.Lock()
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.socket.bind(("127.0.0.1", port))
-        self.port = self.socket.getsockname()[1]
-        self.socket.listen(4)
-        self.socket.settimeout(0.1)
-        self.script = []
-        self.connections = []
-        self.accepted = 0
-        self.running = True
-        self.thread = threading.Thread(target=self._serve, daemon=True)
-        self.thread.start()
-
-    def queue(self, expected_bytes, status=0, text=b"pid=219\n", delay=0.0):
-        entry = {
-            "expected": expected_bytes,
-            "status": status,
-            "text": text,
-            "delay": delay,
-            "received": bytearray(),
-            "received_event": threading.Event(),
-            "done": threading.Event(),
-        }
-        with self.lock:
-            self.script.append(entry)
-        return entry
-
-    def _serve(self):
-        while self.running:
-            try:
-                connection, _ = self.socket.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            self.accepted += 1
-            with self.lock:
-                entry = self.script.pop(0) if self.script else None
-            if entry is None:
-                connection.close()
-                continue
-            connection.settimeout(5)
-            try:
-                received = entry["received"]
-                while len(received) < entry["expected"]:
-                    chunk = connection.recv(65536)
-                    if not chunk:
-                        break
-                    received.extend(chunk)
-                if len(received) >= entry["expected"]:
-                    entry["received_event"].set()
-                    if entry["delay"]:
-                        time.sleep(entry["delay"])
-                    connection.sendall(
-                        build_cnl1_response(entry["status"], entry["text"])
-                    )
-            except OSError:
-                pass
-            finally:
-                entry["received_event"].set()
-                with self.lock:
-                    self.connections.append(entry)
-                entry["done"].set()
-                connection.close()
-
-    def stop(self):
-        self.running = False
-        try:
-            self.socket.close()
-        except OSError:
-            pass
-        self.thread.join(timeout=2)
 
 
 SAVE_DIAGNOSTIC = "/api/saves/diagnostic"
@@ -334,10 +236,8 @@ def run(root, port, pid):
     check(created is None or 0 < created <= time.time(), "file birth time or null")
     check(entries["hello.nso"]["canDownload"] is True, "nso download flag")
     check(entries["hello.nso"]["canWrite"] is True, "nso write flag")
-    check(entries["hello.nso"]["canLaunch"] is True, "nso launch flag")
     check(entries["hello.nso"]["canView"] is False, "nso view flag")
     check(entries["notes.txt"]["canView"] is True, "txt view flag")
-    check(entries["notes.txt"]["canLaunch"] is False, "txt launch flag")
 
     check(entries["game.nro"]["canView"] is False, "nro view flag")
     for name in ("settings.ini", "unknown.format", ".config", "empty"):
@@ -651,128 +551,10 @@ def run(root, port, pid):
     check(status == 200 and len(data) == len(payload), "download after upload")
 
 
-def run_launches(root, port, launch_port):
-    status, payload, _ = json_request(
-        port, "POST", "/api/launch?path=" + quote("/nso/good.nso")
-    )
-    check(
-        status == 503 and payload["error"]["code"] == "loader_unavailable",
-        f"launch without loader: {status} {payload}",
-    )
-
-    loader = FakeLoader(launch_port)
-    try:
-        def launch(path):
-            return json_request(port, "POST", "/api/launch?path=" + quote(path))
-
-        for path, expected, code in (
-            ("/nso/notes.txt", 403, "launch_forbidden"),
-            ("/Nintendo/Album/photo.jpg", 403, "launch_forbidden"),
-            ("/.webfile-manager/existing.txt", 404, "not_found"),
-            ("/nso/missing.nso", 404, "not_found"),
-            ("/nso/hello.nso", 400, "invalid_nso"),
-            ("/nso/truncated.nso", 400, "invalid_nso"),
-        ):
-            status, payload, _ = launch(path)
-            check(
-                status == expected and payload["error"]["code"] == code,
-                f"launch refusal {path}: {status} {payload}",
-            )
-        status, _, _ = json_request(
-            port, "GET", "/api/launch?path=" + quote("/nso/good.nso")
-        )
-        check(status == 405, "launch method check")
-        status, _, _ = request(
-            port,
-            "POST",
-            "/api/launch?path=" + quote("/nso/good.nso"),
-            body=b"x",
-        )
-        check(status == 400, "launch rejects request body")
-        time.sleep(0.05)
-        check(loader.accepted == 0, f"invalid launches connected: {loader.accepted}")
-
-        good = (root / "nso" / "good.nso").read_bytes()
-        entry = loader.queue(len(good), 0, b"pid=219\n")
-        status, payload, _ = launch("/nso/good.nso")
-        check(
-            status == 200 and payload == {"path": "/nso/good.nso", "pid": 219},
-            f"launch success: {status} {payload}",
-        )
-        check(entry["done"].wait(2), "loader handled success launch")
-        check(bytes(entry["received"]) == good, "launch sends raw NSO bytes")
-
-        trailing = (root / "nso" / "trailing.nso").read_bytes()[:0x200]
-        entry = loader.queue(len(trailing), 0, b"pid=220\n")
-        status, payload, _ = launch("/nso/trailing.nso")
-        check(status == 200 and payload["pid"] == 220, f"trailing launch {status} {payload}")
-        check(
-            entry["done"].wait(2) and bytes(entry["received"]) == trailing,
-            "launch sends only header-declared bytes",
-        )
-
-        entry = loader.queue(len(good), 5, b"stage=sm step=3 rc=0x6359\n")
-        status, payload, _ = launch("/nso/good.nso")
-        check(
-            status == 502
-            and payload["error"]["code"] == "launch_failed"
-            and "stage=sm step=3 rc=0x6359" in payload["error"]["message"],
-            f"loader refusal: {status} {payload}",
-        )
-        check(entry["done"].wait(2), "loader handled refusal")
-
-        entry = loader.queue(len(good), 4, b"busy\n")
-        status, payload, _ = launch("/nso/good.nso")
-        check(
-            status == 409 and payload["error"]["code"] == "loader_busy",
-            f"loader busy: {status} {payload}",
-        )
-        check(entry["done"].wait(2), "loader handled busy")
-
-        entry = loader.queue(len(good), 0, b"pid=221\n", delay=0.4)
-        result = {}
-
-        def do_launch():
-            result["value"] = launch("/nso/good.nso")
-
-        worker = threading.Thread(target=do_launch)
-        worker.start()
-        check(entry["received_event"].wait(2), "loader received delayed launch")
-        started = time.time()
-        status, health, _ = json_request(port, "GET", "/api/health")
-        elapsed = time.time() - started
-        check(status == 200 and elapsed < 0.5, f"health during launch ({elapsed:.2f}s)")
-        status, payload, _ = json_request(
-            port, "GET", "/api/download?path=" + quote("/nso/hello.nso")
-        )
-        check(
-            status == 503 and payload["error"]["code"] == "busy",
-            "single transfer lock during launch",
-        )
-        worker.join(timeout=5)
-        check(
-            not worker.is_alive()
-            and result.get("value", (0,))[0] == 200
-            and result["value"][1]["pid"] == 221,
-            f"delayed launch result: {result.get('value')}",
-        )
-        check(entry["done"].wait(2), "loader handled delayed launch")
-    finally:
-        loader.stop()
-
-    status, payload, _ = json_request(
-        port, "POST", "/api/launch?path=" + quote("/nso/good.nso")
-    )
-    check(
-        status == 503 and payload["error"]["code"] == "loader_unavailable",
-        f"launch after loader stop: {status} {payload}",
-    )
-
-
 def run_save_volume(binary, root):
     save_root = Path(tempfile.mkdtemp(prefix="webfile-save-"))
     try:
-        nso_bytes = build_nso(0x200)
+        nso_bytes = b"NSO0" + bytes(0x1fc)
         save_one = save_root / "abcdef0000000000"
         save_two = save_root / "abcdef0000000004"
         for folder in (save_one, save_two):
@@ -808,7 +590,7 @@ def run_save_volume(binary, root):
             check(status == 200 and data == expected, f"{label}: {status} {data!r}")
 
         def check_read_only(entry, label):
-            flags = ("canWrite", "canDownload", "canView", "canLaunch")
+            flags = ("canWrite", "canDownload", "canView")
             check(entry["type"] == "dir" and all(entry[k] is False for k in flags), f"{label}: {entry}")
 
         env = {"WEBFILE_SAVE_FIXTURE": "mixed", "WEBFILE_SAVE_ROOT": str(save_root)}
@@ -848,13 +630,12 @@ def run_save_volume(binary, root):
             save_listing(path_two, {"data.bin"}, "second profile isolation", can_create=True)
             save_listing(path_one + "/nested", {"inner.dat"}, "save subfolder",
                          can_create=True, can_write=True)
-            check(all(e["canWrite"] and not e["canLaunch"] for e in entries.values()),
-                  "save content writable except launch")
+            check(all(e["canWrite"] for e in entries.values()), "save content writable")
             for name, expected in (
                 ("data.bin", {"type": "file", "size": len(b"save-one"), "canDownload": True, "canView": False}),
                 ("readme.txt", {"canDownload": True, "canView": True}),
                 ("settings", {"canDownload": True, "canView": True}),
-                ("game.nso", {"canDownload": True, "canView": False, "canLaunch": False}),
+                ("game.nso", {"canDownload": True, "canView": False}),
                 ("nested", {"type": "dir", "canWrite": True, "canDownload": False, "canView": False}),
             ):
                 check(all(entries[name].get(k) == v for k, v in expected.items()), f"save {name}: {entries[name]}")
@@ -925,7 +706,6 @@ def run_save_volume(binary, root):
                 ("POST", api("rename", path_one + "/data.bin", None) + "&name=" + quote("renamed.bin"), None),
                 ("POST", api("move", path_one + "/data.bin", None) + "&destination=" + quote("/"), None),
                 ("DELETE", api("file", path_one + "/data.bin", None), None),
-                ("POST", api("launch", "/nso/good.nso", None), None),
             )
             for query in ("&volume=", "&volume=bogus", "&volume=sd&volume=save", "&volume=save&volume=sd", "&%76olume=save"):
                 for method, base_url, body in invalid_bases:
@@ -938,7 +718,6 @@ def run_save_volume(binary, root):
                 ("POST", api("move", path_one) + "&destination=" + quote("/"), None),
                 ("DELETE", api("file", path_one), None),
                 ("POST", api("upload", path_one + "/.webfile-manager.upload"), b"x"),
-                ("POST", api("launch", path_one + "/game.nso"), None),
             )
             for method, url, body in container_ops:
                 expect(port, method, url, 403, body, label="save container edit refused")
@@ -1090,8 +869,7 @@ def run_other_saves(binary, root):
                 status, body, _ = json_request(port, "GET", api("list", base))
                 entry = {e["name"]: e for e in body["entries"]}.get(filename)
                 check(status == 200 and body["canCreate"] is False and body["canWrite"] is False
-                      and entry and entry["canWrite"] is False and entry["canDownload"] is True
-                      and entry["canLaunch"] is False,
+                      and entry and entry["canWrite"] is False and entry["canDownload"] is True,
                       f"{container} read-only listing: {status} {body}")
                 got, _, data = request(port, "GET", api("download", f"{base}/{filename}"))
                 check(got == 200 and data == payload, f"{container} download: {got} {data!r}")
@@ -1153,8 +931,7 @@ def run_internal_volume(binary, root):
                   f"internal root lists the whole tree: {sorted(names)}")
             for name, entry in names.items():
                 is_dir = entry["type"] == "dir"
-                check(entry["canWrite"] is False and entry["canLaunch"] is False
-                      and entry["canDownload"] is (not is_dir),
+                check(entry["canWrite"] is False and entry["canDownload"] is (not is_dir),
                       f"internal entry {name} read-only: {entry}")
             check(names["readme.txt"]["canView"] is True, "internal text preview offered")
             check(names["boot.bin"]["canView"] is False, "internal binary not previewable")
@@ -1169,11 +946,11 @@ def run_internal_volume(binary, root):
             status, _, data = request(port, "GET", api("text", "/readme.txt"))
             check(status == 200 and data == b"user note\n", f"internal text preview: {status}")
 
-            # Every mutating path and launch is refused at the volume boundary.
+            # Every mutating path is refused at the volume boundary.
             for method, endpoint, body in (
                 ("POST", "upload", b"x"), ("POST", "folder", None),
                 ("POST", "rename", None), ("POST", "move", None),
-                ("POST", "launch", None), ("DELETE", "file", None),
+                ("DELETE", "file", None),
             ):
                 got, payload, _ = json_request(port, method, api(endpoint, "/readme.txt"), body)
                 check(got == 403 and payload and payload["error"]["code"] == "read_only",
@@ -1227,7 +1004,7 @@ def run_readonly_extras(binary, root):
                 check(got == 200 and data == payload_bytes, f"{vol_id} download: {got} {data!r}")
                 for method, endpoint, body in (
                     ("POST", "upload", b"x"), ("POST", "folder", None),
-                    ("DELETE", "file", None), ("POST", "launch", None),
+                    ("DELETE", "file", None),
                 ):
                     code, perr, _ = json_request(port, method, api(endpoint, file_path), body)
                     check(code == 403 and perr["error"]["code"] == "read_only",
@@ -1258,10 +1035,6 @@ def main():
         (root / "nso" / "split.utf8").write_bytes(b"x" * (256 * 1024 - 2) + "€".encode())
         (root / "nso" / "big.txt").write_bytes(b"0123456789abcdef" * 20000)
         (root / "nso" / "server.Log").write_bytes(b"[INFO] Ready\n")
-        good_nso = build_nso(0x200)
-        (root / "nso" / "good.nso").write_bytes(good_nso)
-        (root / "nso" / "trailing.nso").write_bytes(good_nso + b"trailing")
-        (root / "nso" / "truncated.nso").write_bytes(good_nso[:0x180])
         (root / "main").write_bytes(b"loader")
         (root / "main.npdm").write_bytes(b"npdm")
         (root / "Nintendo" / "Contents").mkdir(parents=True)
@@ -1274,15 +1047,9 @@ def main():
 
         run_save_diagnostic(binary, root)
         port = free_port()
-        launch_port = free_port()
-        while launch_port == port:
-            launch_port = free_port()
-        server = Server(
-            binary, root, port, {"WEBFILE_LAUNCH_PORT": str(launch_port)}
-        )
+        server = Server(binary, root, port)
         try:
             run(root, port, server.process.pid)
-            run_launches(root, port, launch_port)
         finally:
             server.stop()
         run_save_volume(binary, root)

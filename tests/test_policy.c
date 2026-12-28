@@ -103,7 +103,6 @@ static void testPolicy(void) {
     CHECK(!policyCanWrite("/kaihen"));
     CHECK(!policyCanCreateIn("/KaiHen/plugins"));
     CHECK(!policyCanWrite("/KAIHEN/plugins/test.nso"));
-    CHECK(!policyCanLaunchNso("/kaihen/plugins/test.nso"));
     CHECK(policyCanViewText("/kaihen/plugin-status.txt"));
     CHECK(policyCanWrite("/kaihen-backup"));
     CHECK(!policyCanWrite("/main"));
@@ -151,13 +150,6 @@ static void testPolicy(void) {
     CHECK(!policyCanViewText("/.webfile-manager/README"));
     CHECK(!policyCanViewText("/Nintendo/Album/notes.txt"));
     CHECK(!policyCanViewText("/.webfile-manager/notes.txt"));
-    CHECK(policyCanLaunchNso("/nso/hello.nso"));
-    CHECK(policyCanLaunchNso("/NSO/HELLO.NSO"));
-    CHECK(!policyCanLaunchNso("/nso/hello.nro"));
-    CHECK(!policyCanLaunchNso("/nso/nso"));
-    CHECK(!policyCanLaunchNso("/Nintendo/Album/hello.nso"));
-    CHECK(!policyCanLaunchNso("/.webfile-manager/hello.nso"));
-    CHECK(!policyCanLaunchNso("/main"));
 
     CHECK(policyCanCreateIn("/"));
     CHECK(policyCanCreateIn("/nso"));

@@ -56,7 +56,6 @@
         moveNote: document.getElementById("move-note"),
         batch: document.getElementById("batch"),
         viewer: document.getElementById("viewer"),
-        launch: document.getElementById("launch"),
         status: document.getElementById("status"),
         progress: document.getElementById("progress"),
         progressBar: document.getElementById("progress-bar"),
@@ -267,10 +266,6 @@
     function entryCanWrite(entry) {
         return state.route === "volume" &&
             !volumeIsReadOnly(state.volumeId) && Boolean(entry.canWrite);
-    }
-
-    function entryCanLaunch(entry) {
-        return state.route === "volume" && state.volumeId === "sd" && Boolean(entry.canLaunch);
     }
 
     function routeHash(volumeId, path) {
@@ -537,50 +532,6 @@
         }
     }
 
-    function confirmLaunch(entry) {
-        if (!entryCanLaunch(entry)) return;
-        const path = joinPath(state.path, entry.name);
-        els.details.close();
-        document.getElementById("launch-title").replaceChildren(
-            icon("nso"), element("span", "", entry.name)
-        );
-        const detail = document.getElementById("launch-detail");
-        const result = document.getElementById("launch-result");
-        const progress = document.getElementById("launch-progress");
-        const confirm = document.getElementById("launch-confirm");
-        const cancel = document.getElementById("launch-cancel");
-        detail.hidden = false;
-        result.textContent = "";
-        result.classList.remove("error", "success");
-        confirm.hidden = false;
-        cancel.textContent = "Cancel";
-        confirm.onclick = async () => {
-            // Once sent, the launch can't be cancelled from the browser.
-            els.launch.oncancel = event => event.preventDefault();
-            confirm.hidden = true;
-            cancel.disabled = true;
-            detail.hidden = true;
-            progress.hidden = false;
-            result.textContent = "Launching…";
-            try {
-                await fetchJson(apiUrl("/api/launch", { volume: "sd", path: path }), { method: "POST" });
-                result.textContent = "Launched on your console.";
-                result.classList.add("success");
-            } catch (error) {
-                result.textContent = "Launch failed: " + error.message;
-                result.classList.add("error");
-            } finally {
-                els.launch.oncancel = null;
-                progress.hidden = true;
-                cancel.disabled = false;
-                cancel.textContent = "Close";
-                cancel.focus();
-            }
-        };
-        cancel.onclick = () => els.launch.close();
-        els.launch.showModal();
-    }
-
     function showDetails(entry) {
         const title = document.getElementById("entry-title");
         title.replaceChildren(icon(entryKind(entry)), element("span", "", entry.name));
@@ -612,11 +563,6 @@
             rename.onclick = () => renameEntry(entry);
             move.onclick = () => chooseDestination([entry]);
             actions.append(remove, rename, move);
-        }
-        if (entryCanLaunch(entry)) {
-            const launch = element("button", "primary", "Launch");
-            launch.onclick = () => confirmLaunch(entry);
-            actions.append(launch);
         }
         if (entry.canView) {
             const view = element("button", "", "View");
@@ -699,7 +645,6 @@
         name.append(icon(entryKind(entry)), filename);
         name.onclick = () => {
             if (entry.type === "dir") navigate(state.volumeId, joinPath(state.path, entry.name));
-            else if (entryCanLaunch(entry)) confirmLaunch(entry);
             else if (entry.canView) openText(entry);
             else showDetails(entry);
         };

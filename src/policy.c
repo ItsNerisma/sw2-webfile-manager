@@ -297,11 +297,6 @@ bool policyCanViewText(const char* path) {
     return true;
 }
 
-bool policyCanLaunchNso(const char* path) {
-    return path != NULL && policyCanDownload(path) && !firstIs(path, "kaihen") &&
-           hasExtension(policyBaseName(path), ".nso");
-}
-
 bool policyCanCreateIn(const char* dir) {
     if (dir == NULL || policyValidatePath(dir) != POLICY_OK) {
         return false;
