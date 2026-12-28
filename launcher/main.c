@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <sys/stat.h>
 #include <switch.h>
 #include <switch/applets/libapplet.h>
 
@@ -7,12 +8,20 @@
  * that block list. */
 static const char manager_url[] = "http://0.0.0.0:7777/";
 static const char whitelist_pattern[] = "^http://0\\.0\\.0\\.0:7777/.*$";
-static const char launcher_log_path[] = "sdmc:/switch/webfile/launcher.log";
+/* The plugin keeps its own logs in the same folder. */
+static const char app_dir[] = "sdmc:/switch/sw2-webfile-manager";
+static const char logs_dir[] = "sdmc:/switch/sw2-webfile-manager/logs";
+static const char launcher_log_path[] =
+    "sdmc:/switch/sw2-webfile-manager/logs/launcher.log";
 
 static void log_attempt(const char *url, Result create_result,
                         Result whitelist_result, Result show_result,
                         int applet_reason)
 {
+    /* Either folder may already exist. If one cannot be created, fopen fails
+     * and the launch continues without a log. */
+    (void)mkdir(app_dir, 0777);
+    (void)mkdir(logs_dir, 0777);
     FILE *file = fopen(launcher_log_path, "a");
     if (!file) {
         return;

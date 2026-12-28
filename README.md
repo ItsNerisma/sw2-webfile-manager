@@ -38,7 +38,7 @@ You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) on the console. 
 Optional: `sw2-webfile-manager.nro` lets you use the file manager on the console itself, without a phone or computer. It opens the same page on the console's screen.
 
 1. Install the plugin first. The NRO only opens the page, so the plugin must be running on port 7777.
-2. Download `sw2-webfile-manager.nro` from the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest) and put it in `/switch/webfile/` on the SD card.
+2. Download `sw2-webfile-manager.nro` from the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest) and put it in `/switch/sw2-webfile-manager/` on the SD card.
 3. Add it to the HOME Menu with a tool that turns NRO files into titles, then open **WebFile Manager**.
 
 Close the page to return to the HOME Menu.

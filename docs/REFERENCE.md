@@ -95,7 +95,7 @@ Run `make launcher` to build `build/sw2-webfile-manager.nro` with the
 `elf2nro` and `nacptool` from `$DEVKITPRO/tools/bin`.
 
 With the server NSO already running on port 7777, place the NRO in
-`/switch/webfile/` on the SD card. Once a separate tool has added it to the HOME
+`/switch/sw2-webfile-manager/` on the SD card. Once a separate tool has added it to the HOME
 Menu, opening the title starts the system Web Applet directly on `http://0.0.0.0:7777/`.
 No menu or button press is needed; closing the applet returns to the HOME Menu.
 
@@ -106,7 +106,7 @@ the Web Applet whitelist for that URL. It does not start the server or try
 fallback ports (7778 to 7780), so start kaiHEN first.
 
 Each launch appends the URL and result codes to
-`sdmc:/switch/webfile/launcher.log`. If the applet cannot be created or
+`sdmc:/switch/sw2-webfile-manager/logs/launcher.log`. If the applet cannot be created or
 started, the launcher shows the result codes and waits for **B**.
 
 ## HTTP API
