@@ -1,77 +1,144 @@
-<p align="center">
-  <img src="launcher/icon.jpg" width="128" alt="WebFile Manager icon">
-</p>
+<div align="center">
 
-<h1 align="center">sw2-webfile-manager</h1>
+<img src="launcher/icon.jpg" width="112" alt="WebFile Manager icon">
 
-<p align="center">Manage your Nintendo Switch 2 files from any browser on your network.</p>
+# sw2-webfile-manager
 
-The console runs a small web server. Open its address on a phone or computer to
-browse the SD card and game saves. There is nothing to install on that device,
-and no Internet access is needed.
+**Manage your Switch 2 files from any browser on your network**
 
-## Features
+[Install](#install) · [Everyday use](#everyday-use) · [What you can open](#what-you-can-open) · [Troubleshooting](#troubleshooting) · [Build](#build-from-source)
 
-- **Transfer**: drop files or whole folders onto the page, download files one by one
-- **Organize**: create folders, rename, move and delete, with multiple selection
-- **Preview**: read text files and logs in the browser
-- **Edit game saves**: browse saves by game and profile, then replace their files
-- **Launch** (requires CivSwitchNativeLoader): start compatible `.nso` files from the SD card
+</div>
 
-## How it works
+Open your console's address on a phone or computer to browse the SD card, send and download files, and edit game saves. The page comes from the console itself: there is nothing to install on the other device, and no Internet access is needed.
 
+![The switch folder of an SD card, with its folders and files, and buttons to create a folder and upload](docs/screenshot.png)
+
+## Install
+
+You need a recent [kaiHEN](https://github.com/ouncebrew/kaihen) on the console. The plugin was tested with the `main` branch from 19 December 2026, not with the older `20261201.1` release.
+
+> [!WARNING]
+> There is no password and no encryption. Anyone on your network can read, change and delete your files, so only use it on a network you trust.
+
+1. Download `sw2-webfile-manager.nso` from the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest) and put it in `/kaihen/plugins/sw2-webfile-manager/` on the SD card.
+
+2. Put the SD card back and start kaiHEN. The plugin starts with it.
+
+3. On a device connected to the same network, open this address with your console's IP:
+
+   ```text
+   http://192.168.1.20:7777
+   ```
+
+   The IP address is in the console's Internet settings.
+
+## Everyday use
+
+### Send files
+
+Open the destination folder, then drop files or whole folders onto the page. You can also choose files with **Upload**. The page asks before replacing a file, and if the transfer is cut, the previous file stays in place.
+
+### Download and read files
+
+Use the download button on a file's row. Files download one at a time, and folders cannot be downloaded.
+
+Click a text file or a log to read it in the browser. The preview shows the first 256 KiB.
+
+### Organize
+
+**New folder** creates a folder. The **···** menu on each row renames, moves or deletes an entry. To move or delete several at once, tick their boxes, or hold Shift to select a range.
+
+Deleting a folder also deletes everything in it, after a confirmation.
+
+### Edit a game save
+
+1. Close the game, and keep a copy of the files you are about to change.
+2. Open `save:/`, then the game's application ID, then the profile.
+3. Upload, rename, move or delete files as on the SD card.
+
+Each change is written to the save before the page reports success.
+
+### Open it from the HOME Menu
+
+This part is optional. `sw2-webfile-manager.nro`, also in the [latest release](https://github.com/ItsNerisma/sw2-webfile-manager/releases/latest), opens the same page on the console's own screen.
+
+Put it in `/switch/webfile/` on the SD card, then add it to the HOME Menu with a tool that turns NRO files into titles. It only opens the page, so the plugin must already be running on port 7777.
+
+## What you can open
+
+| Location | Contents | Access |
+| --- | --- | --- |
+| `sd:/` | SD card | Read and write, except the files below |
+| `save:/` | Game saves, by game and profile | Read and write for profiles, read-only for the game's other saves |
+| `internal:/` | Internal storage, user partition | Read-only |
+| `system:/` | Internal storage, system partition | Read-only |
+| `content-sys:/`, `content-user:/` | Installed content | Read-only |
+
+The internal locations hold raw data, often encrypted. They are useful for a backup, not for reading files directly.
+
+On the SD card, `/kaihen`, `/main` and `/main.npdm` are read-only. In `/Nintendo`, only the album is listed, and its files cannot be downloaded.
+
+## Update or remove the plugin
+
+`/kaihen` is read-only in the page, so the plugin cannot replace itself. Copy the new NSO to the SD card from your PC, or send it with [khtools](https://github.com/ItsNerisma/kaihen-remote-devtools):
+
+```sh
+khtools upload sw2-webfile-manager.nso /kaihen/plugins/sw2-webfile-manager/ --overwrite
 ```
- Browser  ── HTTP :7777 ──▶  sw2-webfile-manager  ──▶  SD card and game saves
-                                     │
-                                     └── 127.0.0.1:6767 ──▶  CivSwitchNativeLoader
-                                                             (launches .nso files)
+
+```sh
+khtools restart sw2-webfile-manager
 ```
 
-kaiHEN starts the manager as a background plugin. The NSO embeds the web page.
-Only the optional launch feature uses CivSwitchNativeLoader.
+To keep the plugin installed without starting it, create an empty file named `manual.flag` in `/kaihen/plugins/sw2-webfile-manager/flags/`. To remove it, delete its folder.
 
-## Quick start
+## Troubleshooting
 
-You need devkitA64, libounce, Git and a `sw2-log-lib` checkout next to this
-one. The first build fetches [kaiHEN main](https://github.com/ouncebrew/kaihen/tree/main)
-and builds its plugin runtime locally. `make update-kaihen` refreshes that
-checkout and rebuilds the plugin.
+**The page does not load.** Check that both devices are on the same network and that the address starts with `http://`, not `https://`. If port 7777 was already taken, the plugin uses the next free one, up to 7780.
 
-1. Run `make` and copy the `build/kaihen/plugins/sw2-webfile-manager/` folder
-   into `/kaihen/plugins/` on the SD card.
-2. Start kaiHEN on a trusted network. The server starts automatically, without
-   a password. Check `/kaihen/plugin-status.txt` for startup errors.
-3. Open `http://<console-ip>:7777`.
+**It still does not load.** Look for `sw2-webfile-manager` in `/kaihen/plugin-status.txt` on the SD card: kaiHEN writes there whether each plugin started.
 
-To update, replace the file offline and restart kaiHEN. To disable the server,
-create an empty `flags/manual.flag` in the plugin folder before the next start. Do not autostart the old loader copy too.
+**The page loads, but something fails.** Open `/api/health` at the same address, and look at the plugin's log in `/switch/sw2-webfile-manager/logs/`.
 
-To open the same interface from the console's HOME Menu, run
-`make launcher` and copy `build/sw2-webfile-manager.nro` to `/switch/webfile/`.
-Opening the WebFile Manager title starts the system Web Applet on the
-running manager; see [Reference](docs/REFERENCE.md#optional-home-menu-launcher).
+**A save does not open.** Close the game and try again.
 
-If the page does not load, try `http://<console-ip>:7777/api/health`. If port
-7777 is already taken, the server uses the next free one, up to 7780.
+## Build from source
 
-`make test` runs the tests on your computer, without a console.
+You need devkitPro with devkitA64, libounce, `elf2nso` and `bin2s`, plus Git. Clone the shared logger next to this repository:
 
-## Before you use it
+```sh
+git clone https://github.com/ItsNerisma/sw2-log-lib.git ../sw2-log-lib
+```
 
-- **Use a trusted network only.** There is no password or encryption: anyone who
-  can reach the server can read, change and delete the files it exposes.
-- **Close the game before opening its save.** Save editing has only been tested
-  on a computer so far, so try it on a save you can afford to lose.
-- **Some files are protected.** `/kaihen`, `/main` and `/main.npdm` are read-only. In
-  `/Nintendo`, only the album is listed, and its files cannot be downloaded.
+Then build the plugin. The first build also downloads kaiHEN's `main` branch:
 
-## Learn more
+```sh
+make
+```
 
-- [Reference](docs/REFERENCE.md): HTTP API, safety rules, logs, updating a
-  running manager, optional HOME Menu launcher
-- [Specification](SPECIFICATIONS.md): goals for V1, including features not built yet
-- [Design](DESIGN.md): technical choices
+The result is in `build/kaihen/plugins/sw2-webfile-manager/`. Copy that folder to `/kaihen/plugins/` on the SD card.
+
+To build the HOME Menu NRO:
+
+```sh
+make launcher
+```
+
+To test the server on your PC, with a C compiler and Python 3:
+
+```sh
+make test
+```
+
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [Reference](docs/REFERENCE.md) | HTTP API, safety rules, network recovery, logs |
+| [Specification](SPECIFICATIONS.md) | Goals for V1, including features that do not exist yet |
+| [Design](DESIGN.md) | Technical choices and what remains to be checked |
 
 ## License
 
-GPL-2.0-only
+[GPL-2.0-only](LICENSE)

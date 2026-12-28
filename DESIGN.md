@@ -119,8 +119,8 @@ No console interaction was performed while writing this design.
   folder creation, upload, rename, deletion and copy destination is refused at
   the volume capability boundary before any filesystem call. Each handle stays
   private to the provider. Reading these volumes is measured-safe (FSDUMP
-  research); opening them from this NSO is still pending console qualification
-  (gate G9 for USER; the System and content-storage opens extend it).
+  research), and browsing and downloading from them through this NSO was confirmed
+  on console. Gate G9 still requires recorded result codes.
 - The `save` provider exposes game saves in `User` space (and, after
   qualification, `SdUser`). Account saves are read-write: allow export and write
   as soon as the read-write open succeeds and ownership checks pass. Replacement
@@ -267,7 +267,7 @@ download.
 
 ### Virtual saves volume (`save`)
 
-The browser builds its virtual root from `GET /api/volumes`. The `save` volume supports listing, preview, single-file download and edits to entries inside a save (upload, folder creation, rename, move within the same save, delete). The diagnostic and explorer share the filtered metadata reader for primary Account saves in User space. Host tests cover the write path; the console write/commit path still needs G5 verification with disposable data.
+The browser builds its virtual root from `GET /api/volumes`. The `save` volume supports listing, preview, single-file download and edits to entries inside a save (upload, folder creation, rename, move within the same save, delete). The diagnostic and explorer share the filtered metadata reader for primary Account saves in User space. Host tests cover the write path, and save edits were confirmed on console. G5 still requires a failed-commit check with disposable data.
 
 - The root lists `Account` saves grouped as `/title-id/profile-id/`. The title
   ID and profile UID identify the game and user; friendly names are added only

@@ -88,7 +88,8 @@ build/%.o: src/%.c $(HOST_HEADERS) $(SW2LOG_HEADERS) Makefile
 $(WEB_OBJECT): $(WEB_ASM)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# The logger reads the module name: logs go to /logs/sw2-webfile-manager/.
+# The logger reads the module name: logs go to
+# /switch/sw2-webfile-manager/logs/.
 build/plugin.elf: build/plugin.o build/fs_webapplet_hook.o \
                   build/webapplet_hook_code.o $(NX_OBJECTS) $(WEB_OBJECT) \
                   $(SW2LOG_LIB) $(PLUGIN_LIB)

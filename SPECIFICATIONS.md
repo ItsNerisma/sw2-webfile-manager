@@ -10,7 +10,7 @@ When requirements conflict, protect the console first. Keep the explorer easy to
 
 ### Connecting from a browser
 
-[CivSwitchNativeLoader](https://github.com/ItsNerisma/CivSwitchNativeLoader) launches the NSO as a background service. The user enters `http://<console-ip>:7777` in a browser on the same local network. The first page is the file explorer, with no dashboard, sign-in or pairing step.
+kaiHEN starts the NSO as a background plugin. The user enters `http://<console-ip>:7777` in a browser on the same local network. The first page is the file explorer, with no dashboard, sign-in or pairing step.
 
 The NSO serves the entire interface, including scripts, styles and icons. Once launched, it must work without Internet access, a microSD Express card or an on-console interface. A companion NRO is outside V1.
 
