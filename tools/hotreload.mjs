@@ -132,7 +132,7 @@ async function main(args) {
         }
     }
     const loader = await loadClient();
-    execFileSync('make', ['-s', '-B', 'check', 'test', 'all'], { stdio: 'inherit' });
+    execFileSync('make', ['-s', '-B', 'check', 'test', 'legacy'], { stdio: 'inherit' });
     // Keep the same bytes through verification and restart, even if another build runs.
     const image = await readFile('build/homebrew.nso');
     await hotreload(host, pid, image, loader);

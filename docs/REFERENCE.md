@@ -27,7 +27,7 @@ Under `save:/`, choose a game by application ID, then a container. A game's Acco
 - Click a UTF-8 text file to preview up to 256 KiB, including `.ini` files, unfamiliar extensions and files without an extension. Known binaries such as `.bin` and `.nro` open their details instead. Download always returns the full file.
 - clicking a readable `.nso` file opens a launch confirmation, then streams the image to CivSwitchNativeLoader on the console's loopback port 6767.
 - `/api/health` for startup diagnostics when stdout is not visible
-- child SM handshake expected by CivSwitchNativeLoader; the loader answers `pid=...` and the result is reported as `smProxy`/`smStage`/`smResult`
+- kaiHEN supplies the SM proxy and FS root. `smStage` and `smResult` are zero because only the legacy build performs the loader handshake. Plugin readiness does not imply a working network; check `/api/health` separately.
 
 Not implemented yet: multi-file ZIP downloads, resumable uploads, and the
 dedicated Album view. The read-only internal `USER` volume is implemented and
@@ -45,6 +45,7 @@ visible output.
 
 ## Safety rules enforced by the server
 
+- `sd:/kaihen/` is read-only. Plugins cannot be launched through the loader from this directory.
 - `sd:/main` and `sd:/main.npdm` are visible and readable but never writable,
   whether they exist or not (case-insensitive, trailing dot or space aliases
   rejected).
@@ -69,7 +70,7 @@ destination exists, the previous file is moved aside, the temporary file is
 
 ## Prerequisites
 
-- devkitPro with devkitA64
+- devkitPro with devkitA64, plus Git to fetch the official kaiHEN `main` branch
 - libounce (installed under `$DEVKITPRO/libounce`)
 - elf2nso and bin2s (installed under `$DEVKITPRO/tools/bin`)
 - a `sw2-log-lib` checkout next to this one, or its path in `make SW2LOG=<path>`
@@ -81,9 +82,12 @@ destination exists, the previous file is moved aside, the temporary file is
 make
 ```
 
-Output: `build/homebrew.nso` (first four bytes `NSO0`).
+Output: `build/kaihen/plugins/sw2-webfile-manager/sw2-webfile-manager.nso` (`NSO0`). See the [installation steps](../README.md#quick-start).
+
+The first `make` or `make check` clones `ouncebrew/kaihen` into `build/deps/kaihen-main` and records the commit in `build/deps/kaihen.rev`. The plugin uses the headers and runtime from that checkout, not the installed portlib. `make update-kaihen` advances to `main` and rebuilds. After `make clean`, the next plugin build fetches `main` again. Host tests do not need Git or network access.
 
 ```
+make legacy     # build/homebrew.nso for CivSwitchNativeLoader only
 make check      # C syntax check of the NSO sources
 make test       # host unit and integration tests (Python 3 required)
 make clean      # removes build/
@@ -97,23 +101,18 @@ Run `make launcher` to build `build/sw2-webfile-manager.nro` with the
 
 With the server NSO already running on port 7777, place the NRO in
 `/switch/webfile/` on the SD card. Once `sw2-home-tiles` registers the title,
-open it from the HOME Menu. The diagnostic launcher uses the system Web
-Applet. It does not start the server or try its fallback ports (7778–7780).
+opening it starts the system Web Applet directly on `http://0.0.0.0:7777/`.
+No menu or button press is needed; closing the applet returns to the HOME Menu.
 
-- **A** opens the selected path on `127.0.0.1`.
-- **X** opens the same path on the console's LAN IPv4 address, if available.
-- **Y** switches between `/api/health` (the default, plain JSON) and `/` (front page).
-- **L** opens `https://example.com/` as a public HTTPS control. Local tests
-  do not use this site.
-- **R** toggles the explicit Web Applet whitelist. Compare the same `/api/health`
-  URL with it off and on. The list matches only the selected URL, not the
-  front page's scripts or stylesheets.
-- **B** quits the launcher.
+The launcher uses `0.0.0.0` because the Switch 2 Web Applet refuses
+`localhost`, `127.0.0.1` and the console's own LAN address. The manager listens
+on all interfaces, so the request still reaches port 7777. The launcher sets
+the Web Applet whitelist for that URL. It does not start the server or try
+fallback ports (7778–7780), so start kaiHEN first.
 
-After closing the applet, note the URL, the result codes and the exit reason
-shown on screen. Also note what the applet displayed: a successful applet
-call does not mean the page loaded. If neither address works, check that
-port 7777 still responds from another device on the trusted LAN.
+Each launch appends the URL and result codes to
+`sdmc:/switch/webfile/launcher.log`. If the applet cannot be created or
+started, the launcher shows the result codes and waits for **B**.
 
 ## HTTP API
 
@@ -148,7 +147,7 @@ Errors use `{"error":{"code":"...","message":"...","result":"0x..."}}`; the
 
 ## Running on console
 
-Build, then launch `build/homebrew.nso` through
+For kaiHEN, follow the [quick start](../README.md#quick-start). For the legacy version only, run `make legacy`, then launch `build/homebrew.nso` through
 [CivSwitchNativeLoader](https://github.com/ItsNerisma/CivSwitchNativeLoader) on
 a trusted LAN. Open `http://<console-ip>:7777` from a phone or computer; start
 with `/api/health` if the page does not load. When a previous loader child still
@@ -186,7 +185,9 @@ or a failed SD write drops the line silently, so the HTTP server keeps running
 when the SD card is unavailable. The log folder is an ordinary SD path and can
 be browsed or downloaded through the web UI.
 
-### Updating a running manager
+### Updating a running manager (CivSwitchNativeLoader only)
+
+Do not use hot reload for a kaiHEN plugin. Replace the NSO offline and restart kaiHEN.
 
 With Node.js 20+ and npm, run this from the manager checkout on a trusted LAN. No npm install is needed. The script imports the client tools from `~/dev/CivSwitchNativeLoader` by default. Set `CNL_DIR` if your checkout is elsewhere.
 
@@ -211,7 +212,7 @@ the loader writes the launched image to `/main`. Since the manager cannot write
 `/main`, an update uploads the SD copy through the running manager and uses
 the loader's TCP control port (6767) to restart it.
 
-1. Build and test the new image with `make test && make`, then note the size
+1. Build and test the new image with `make test && make legacy`, then note the size
    and `sha256sum build/homebrew.nso`.
 2. Upload it through the running manager, replacing the autostart copy:
 

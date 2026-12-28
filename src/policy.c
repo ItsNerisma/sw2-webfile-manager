@@ -206,7 +206,9 @@ static bool secondComponent(const char* path, const char** startOut,
 }
 
 static bool isProtectedName(const char* name, size_t length) {
-    return asciiEqualFoldN(name, length, "main") ||
+    // kaiHEN starts plugins from the SD card without user confirmation.
+    return asciiEqualFoldN(name, length, "kaihen") ||
+           asciiEqualFoldN(name, length, "main") ||
            asciiEqualFoldN(name, length, "main.npdm");
 }
 
@@ -296,7 +298,7 @@ bool policyCanViewText(const char* path) {
 }
 
 bool policyCanLaunchNso(const char* path) {
-    return path != NULL && policyCanDownload(path) &&
+    return path != NULL && policyCanDownload(path) && !firstIs(path, "kaihen") &&
            hasExtension(policyBaseName(path), ".nso");
 }
 

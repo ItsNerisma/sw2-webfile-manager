@@ -100,6 +100,12 @@ static void testPolicy(void) {
     CHECK(policyIsHidden("/../main"));
 
     CHECK(!policyCanWrite("/"));
+    CHECK(!policyCanWrite("/kaihen"));
+    CHECK(!policyCanCreateIn("/KaiHen/plugins"));
+    CHECK(!policyCanWrite("/KAIHEN/plugins/test.nso"));
+    CHECK(!policyCanLaunchNso("/kaihen/plugins/test.nso"));
+    CHECK(policyCanViewText("/kaihen/plugin-status.txt"));
+    CHECK(policyCanWrite("/kaihen-backup"));
     CHECK(!policyCanWrite("/main"));
     CHECK(!policyCanWrite("/MAIN"));
     CHECK(!policyCanWrite("/main/child"));

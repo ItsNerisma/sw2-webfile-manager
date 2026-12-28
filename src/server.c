@@ -189,6 +189,9 @@ static uint32_t g_smStage = 0;
 static uint32_t g_smResult = 0;
 static bool g_smHasFs = false;
 static bool g_smHasFsProcess = false;
+static bool g_webappletHookInstalled = false;
+static uint32_t g_webappletHookStage = 0;
+static uint32_t g_webappletHookResult = 0;
 
 void serverSetSmDiagnostics(bool active, uint32_t stage, uint32_t rawResult,
                             bool hasFs, bool hasFsProcess) {
@@ -197,6 +200,13 @@ void serverSetSmDiagnostics(bool active, uint32_t stage, uint32_t rawResult,
     g_smResult = rawResult;
     g_smHasFs = hasFs;
     g_smHasFsProcess = hasFsProcess;
+}
+
+void serverSetWebappletHookDiagnostics(bool installed, uint32_t stage,
+                                       uint32_t rawResult) {
+    g_webappletHookInstalled = installed;
+    g_webappletHookStage = stage;
+    g_webappletHookResult = rawResult;
 }
 
 void serverSetLauncherPort(uint16_t port) {
@@ -619,7 +629,9 @@ static void handleHealth(Connection* connection) {
         "\"port\":%u,\"pid\":%u,\"listenErrno\":%d,\"listenFailures\":%u,"
         "\"sdOpen\":%s,\"sdOpenResult\":\"0x%x\","
         "\"stagingRecovered\":%s,\"smProxy\":%s,\"smStage\":%u,"
-        "\"smResult\":\"0x%x\",\"smHasFs\":%s,\"smHasFsProcess\":%s}",
+        "\"smResult\":\"0x%x\",\"smHasFs\":%s,\"smHasFsProcess\":%s,"
+        "\"webappletHook\":%s,\"webappletHookStage\":%u,"
+        "\"webappletHookResult\":\"0x%x\"}",
         SERVER_VERSION, (unsigned long long)uptimeMs,
         (unsigned long long)g_requests, (unsigned)g_fsInitRc,
         (unsigned)g_netInitRc, jsonBool(g_netReady),
@@ -629,7 +641,8 @@ static void handleHealth(Connection* connection) {
         (unsigned)g_sdOpenRc, jsonBool(g_stagingRecovered),
         jsonBool(g_smProxyActive), (unsigned)g_smStage,
         (unsigned)g_smResult, jsonBool(g_smHasFs),
-        jsonBool(g_smHasFsProcess));
+        jsonBool(g_smHasFsProcess), jsonBool(g_webappletHookInstalled),
+        (unsigned)g_webappletHookStage, (unsigned)g_webappletHookResult);
     if (!ok) {
         httpBufFree(&body);
         connectionReset(connection);

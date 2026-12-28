@@ -16,8 +16,15 @@ CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
           -I$(SDK)/include -Isrc $(SW2LOG_CFLAGS)
 
-NX_SOURCES := src/main.c src/server.c src/http.c src/policy.c src/saves.c \
-              src/platform_nx.c src/child_sm.c
+NX_SOURCES := src/server.c src/http.c src/policy.c src/saves.c src/platform_nx.c
+KAIHEN_REPO := https://github.com/ouncebrew/kaihen.git
+KAIHEN_DIR := build/deps/kaihen-main
+KAIHEN_REV := build/deps/kaihen.rev
+PLUGIN_SDK := $(KAIHEN_DIR)/libkaihen
+PLUGIN_LIB := $(PLUGIN_SDK)/build/libkaihen_plugin.a
+PLUGIN_FLAGS := -I$(PLUGIN_SDK)/include
+PLUGIN := build/kaihen/plugins/sw2-webfile-manager/sw2-webfile-manager.nso
+LEGACY_OBJECTS := build/main.o build/child_sm.o
 NX_OBJECTS := $(patsubst src/%.c,build/%.o,$(NX_SOURCES))
 WEB_FILES := src/web/index.html src/web/styles.css src/web/app.js
 WEB_ASM := build/web_assets.s
@@ -32,23 +39,49 @@ HOST_SERVER := build/host/host_server
 HOST_TEST_POLICY := build/host/test_policy
 HOST_TEST_HTTP := build/host/test_http
 HOST_TEST_RECOVERY := build/host/test_recovery
+HOST_TEST_HOOK_CODE := build/host/test_webapplet_hook
 HOST_HEADERS := $(wildcard src/*.h)
 
-.PHONY: all launcher clean check test host-test
+.PHONY: all plugin update-kaihen legacy launcher clean check test host-test
 .DELETE_ON_ERROR:
 
-all: build/homebrew.nso
+all: plugin
+
+plugin: $(PLUGIN)
+
+legacy: build/homebrew.nso
 
 launcher: build/sw2-webfile-manager.nro
 
-check:
-	$(CC) $(CFLAGS) -fsyntax-only $(NX_SOURCES) launcher/main.c
+# Track official main on fresh builds, but reuse the same checkout offline.
+$(KAIHEN_REV):
+	mkdir -p $(@D)
+	test -d $(KAIHEN_DIR)/.git || git clone --depth 1 --branch main $(KAIHEN_REPO) $(KAIHEN_DIR)
+	git -C $(KAIHEN_DIR) rev-parse HEAD > $@
+
+update-kaihen: $(KAIHEN_REV)
+	git -C $(KAIHEN_DIR) pull --ff-only $(KAIHEN_REPO) main
+	git -C $(KAIHEN_DIR) rev-parse HEAD > $(KAIHEN_REV)
+	$(MAKE) plugin
+
+$(PLUGIN_LIB): $(KAIHEN_REV) Makefile
+	$(MAKE) -B -C $(PLUGIN_SDK) LIBOUNCE=$(abspath $(SDK)) build/libkaihen_plugin.a
+
+check: $(KAIHEN_REV)
+	$(CC) $(CFLAGS) -fsyntax-only $(NX_SOURCES) src/main.c src/child_sm.c launcher/main.c
+	$(CC) $(CFLAGS) -fsyntax-only src/webapplet_hook_code.c
+	$(CC) $(CFLAGS) $(PLUGIN_FLAGS) -fsyntax-only src/plugin.c src/fs_webapplet_hook.c
 
 $(WEB_ASM): $(WEB_FILES)
 	mkdir -p build
 	$(BIN2S) $(WEB_FILES) > $@ && printf '\n' >> $@
 
-build/%.o: src/%.c $(SW2LOG_HEADERS) Makefile
+build/plugin.o: private CFLAGS += $(PLUGIN_FLAGS)
+build/plugin.o: $(KAIHEN_REV)
+build/fs_webapplet_hook.o: private CFLAGS += $(PLUGIN_FLAGS)
+build/fs_webapplet_hook.o: $(KAIHEN_REV)
+
+build/%.o: src/%.c $(HOST_HEADERS) $(SW2LOG_HEADERS) Makefile
 	mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -56,10 +89,21 @@ $(WEB_OBJECT): $(WEB_ASM)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The logger reads the module name: logs go to /logs/sw2-webfile-manager/.
-build/homebrew.elf: $(NX_OBJECTS) $(WEB_OBJECT) $(SW2LOG_LIB)
+build/plugin.elf: build/plugin.o build/fs_webapplet_hook.o \
+                  build/webapplet_hook_code.o $(NX_OBJECTS) $(WEB_OBJECT) \
+                  $(SW2LOG_LIB) $(PLUGIN_LIB)
+	$(CC) $(CFLAGS) -specs=$(SDK)/switch.specs \
+	    -Wl,--nx-module-name=sw2-webfile-manager $^ \
+	    -L$(SDK)/lib -lounce_core -o $@
+
+$(PLUGIN): build/plugin.elf
+	mkdir -p $(@D)
+	$(ELF2NSO) $< $@
+
+build/homebrew.elf: $(LEGACY_OBJECTS) $(NX_OBJECTS) $(WEB_OBJECT) $(SW2LOG_LIB)
 	$(CC) $(CFLAGS) -specs=$(SDK)/switch.specs \
 	    -Wl,--nx-module-name=sw2-webfile-manager \
-	    $(NX_OBJECTS) $(WEB_OBJECT) $(SW2LOG_LIB) \
+	    $^ \
 	    -L$(SDK)/lib -lounce_core -o $@
 
 build/homebrew.nso: build/homebrew.elf
@@ -97,16 +141,24 @@ $(HOST_TEST_RECOVERY): tests/test_recovery.c build/host/recovery_server.o \
                        $(SW2LOG_HOST_LIB)
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 
+$(HOST_TEST_HOOK_CODE): tests/test_webapplet_hook.c src/webapplet_hook_code.c \
+                         src/webapplet_hook_code.h
+	mkdir -p build/host
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_webapplet_hook.c \
+	    src/webapplet_hook_code.c -o $@
+
 $(HOST_SERVER): tests/host_main.c $(HOST_CORE_SOURCES) $(HOST_HEADERS) $(WEB_ASM) \
                 $(SW2LOG_HOST_LIB) Makefile
 	mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) tests/host_main.c $(HOST_CORE_SOURCES) \
 	    $(WEB_ASM) $(SW2LOG_HOST_LIB) -o $@
 
-test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_TEST_RECOVERY) $(HOST_SERVER)
+test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_TEST_RECOVERY) \
+                $(HOST_TEST_HOOK_CODE) $(HOST_SERVER)
 	./$(HOST_TEST_POLICY)
 	./$(HOST_TEST_HTTP)
 	./$(HOST_TEST_RECOVERY)
+	./$(HOST_TEST_HOOK_CODE)
 	python3 tests/test_server.py ./$(HOST_SERVER)
 
 clean:

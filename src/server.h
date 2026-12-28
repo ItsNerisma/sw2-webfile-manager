@@ -7,6 +7,10 @@
 void serverSetSmDiagnostics(bool active, uint32_t stage, uint32_t rawResult,
                             bool hasFs, bool hasFsProcess);
 
+// Records the FS Web Applet hook installation outcome for /api/health.
+void serverSetWebappletHookDiagnostics(bool installed, uint32_t stage,
+                                       uint32_t rawResult);
+
 // Overrides the loader port (6767 by default); host tests use this to bind a
 // fake loader on an ephemeral port.
 void serverSetLauncherPort(uint16_t port);
