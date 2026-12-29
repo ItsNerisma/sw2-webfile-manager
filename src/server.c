@@ -11,7 +11,7 @@
 #include "policy.h"
 #include "saves.h"
 
-#define SERVER_VERSION "0.2.0"
+#define SERVER_VERSION "0.2.1"
 
 #define MAX_CONNECTIONS 8
 #define READ_TIMEOUT_MS 10000ull
