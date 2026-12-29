@@ -4,6 +4,7 @@
 #include "fs_webapplet_hook.h"
 #include "platform.h"
 #include "server.h"
+#include "startup_notification.h"
 #include "sw2log.h"
 
 // Only the plugin runtime can install the service sessions from bootstrap.
@@ -34,8 +35,10 @@ int main(void) {
     int result = (int)rc;
     if (R_SUCCEEDED(rc)) {
         logLine("webfile: kaiHEN plugin fs init rc=0x%08x", (unsigned)fsInitRc);
+        serverSetReadyCallback(startupNotificationShow);
         result = serverRun(7777, fsInitRc);
         logLine("webfile: server exit result=%d", result);
+        startupNotificationExit();
         logClose();
     }
     if (fsOpen) {

@@ -38,7 +38,7 @@ The release has two files, and they go in different folders:
    http://192.168.1.20:7777
    ```
 
-   The IP address is in the console's Internet settings.
+   When the plugin starts, a notification on the console shows the address. You can also find the IP address in the console's Internet settings.
 
 ## Open it from the HOME Menu
 
@@ -116,10 +116,11 @@ To keep the plugin installed without starting it, create an empty file named `ma
 
 ## Build from source
 
-You need devkitPro with devkitA64, libounce, `elf2nso` and `bin2s`, plus Git. Clone the shared logger next to this repository:
+You need devkitPro with devkitA64, libounce, `elf2nso` and `bin2s`, plus Git. The notifications also need libkaihen from kaiHEN's `main` branch, installed in devkitPro. Clone the shared logger and the notification library next to this repository:
 
 ```sh
 git clone https://github.com/ItsNerisma/sw2-log-lib.git ../sw2-log-lib
+git clone https://github.com/ItsNerisma/sw2-notify-lib.git ../sw2-notify-lib
 ```
 
 Then build the plugin. The first build also downloads kaiHEN's `main` branch:
@@ -155,4 +156,4 @@ make test
 
 ## License
 
-[GPL-2.0-only](LICENSE)
+[GPL-2.0-only](LICENSE). The notifications come from [sw2-notify-lib](https://github.com/ItsNerisma/sw2-notify-lib), under the MIT license, with its own [third-party licenses](https://github.com/ItsNerisma/sw2-notify-lib/blob/master/THIRD_PARTY_LICENSES.md).

@@ -69,6 +69,7 @@ destination exists, the previous file is moved aside, the temporary file is
 - libounce (installed under `$DEVKITPRO/libounce`)
 - elf2nso and bin2s (installed under `$DEVKITPRO/tools/bin`)
 - a `sw2-log-lib` checkout next to this one, or its path in `make SW2LOG=<path>`
+- a `sw2-notify-lib` checkout next to this one, or its path in `make SW2NOTIFY=<path>`. It compiles against the libkaihen installed in `$DEVKITPRO/portlibs/switch2`
 - `cc` and `python3` for the host tests
 
 ## Build
@@ -147,6 +148,10 @@ After waking the console, check `GET /api/health` at its current IP address. `ne
 - `off`: no NIFM access. HTTP can still run.
 
 The server checks once a second and reopens the listening socket on a network change or when a socket poll lasts at least three seconds. It leaves accepted connections on their normal timeouts. `networkRefreshes` counts these refresh requests, not successful reconnects. The SD log records the reason. As a fallback, the server also renews an idle listener after 30 seconds with events or five seconds without them. These timers do not include the time the console takes to reconnect to Wi-Fi.
+
+### Startup notification
+
+Each time the plugin starts, the console shows **Web File Manager**, `Listening on <IP>:<port>`, once the server listens and the console has an IP address. Waking the console or changing networks does not show it again, even if the address changes. There is no notification when NIFM is unavailable, because the address is then unknown. The legacy build has none.
 
 ### Logs
 

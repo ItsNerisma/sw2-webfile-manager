@@ -11,6 +11,8 @@ LAUNCHER_ICON := launcher/icon.jpg
 include $(SDK)/switch2_cpu.mk
 SW2LOG ?= ../sw2-log-lib
 include $(SW2LOG)/sw2log.mk
+SW2NOTIFY ?= ../sw2-notify-lib
+include $(SW2NOTIFY)/notify.mk
 
 CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
@@ -71,6 +73,7 @@ check: $(KAIHEN_REV)
 	$(CC) $(CFLAGS) -fsyntax-only $(NX_SOURCES) src/main.c src/child_sm.c launcher/main.c
 	$(CC) $(CFLAGS) -fsyntax-only src/webapplet_hook_code.c
 	$(CC) $(CFLAGS) $(PLUGIN_FLAGS) -fsyntax-only src/plugin.c src/fs_webapplet_hook.c
+	$(CC) $(CFLAGS) $(SW2NOTIFY_CFLAGS) -fsyntax-only src/startup_notification.c
 
 $(WEB_ASM): $(WEB_FILES)
 	mkdir -p build
@@ -80,6 +83,9 @@ build/plugin.o: private CFLAGS += $(PLUGIN_FLAGS)
 build/plugin.o: $(KAIHEN_REV)
 build/fs_webapplet_hook.o: private CFLAGS += $(PLUGIN_FLAGS)
 build/fs_webapplet_hook.o: $(KAIHEN_REV)
+
+build/startup_notification.o: private CFLAGS += $(SW2NOTIFY_CFLAGS)
+build/startup_notification.o: src/notification-icon-40x40.rgba $(SW2NOTIFY_HEADERS)
 
 build/%.o: src/%.c $(HOST_HEADERS) $(SW2LOG_HEADERS) Makefile
 	mkdir -p build
@@ -91,11 +97,12 @@ $(WEB_OBJECT): $(WEB_ASM)
 # The logger reads the module name: logs go to
 # /switch/sw2-webfile-manager/logs/.
 build/plugin.elf: build/plugin.o build/fs_webapplet_hook.o \
-                  build/webapplet_hook_code.o $(NX_OBJECTS) $(WEB_OBJECT) \
-                  $(SW2LOG_LIB) $(PLUGIN_LIB)
+                  build/webapplet_hook_code.o build/startup_notification.o \
+                  $(NX_OBJECTS) $(WEB_OBJECT) \
+                  $(SW2LOG_LIB) $(SW2NOTIFY_LIB) $(PLUGIN_LIB)
 	$(CC) $(CFLAGS) -specs=$(SDK)/switch.specs \
 	    -Wl,--nx-module-name=sw2-webfile-manager $^ \
-	    -L$(SDK)/lib -lounce_core -o $@
+	    -L$(SDK)/lib -lounce_core -lm -o $@
 
 $(PLUGIN): build/plugin.elf
 	mkdir -p $(@D)

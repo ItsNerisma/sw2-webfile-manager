@@ -170,6 +170,7 @@ static bool g_smHasFsProcess = false;
 static bool g_webappletHookInstalled = false;
 static uint32_t g_webappletHookStage = 0;
 static uint32_t g_webappletHookResult = 0;
+static ServerReadyCallback g_readyCallback = NULL;
 
 void serverSetSmDiagnostics(bool active, uint32_t stage, uint32_t rawResult,
                             bool hasFs, bool hasFsProcess) {
@@ -185,6 +186,10 @@ void serverSetWebappletHookDiagnostics(bool installed, uint32_t stage,
     g_webappletHookInstalled = installed;
     g_webappletHookStage = stage;
     g_webappletHookResult = rawResult;
+}
+
+void serverSetReadyCallback(ServerReadyCallback callback) {
+    g_readyCallback = callback;
 }
 
 static const char* jsonBool(bool value) {
@@ -2433,6 +2438,7 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
     g_bootMs = platNowMs();
     NetworkWatch watch = {0};
     bool longPoll = false;
+    bool readyReported = false;
     g_listener = -1;
     g_transferConn = -1;
     g_sdOpenAttempted = false;
@@ -2505,6 +2511,13 @@ int serverRun(uint16_t port, uint32_t fsInitRc) {
                     g_loggedListenPort = g_port;
                     logLine("webfile: listening port=%u", (unsigned)g_port);
                 }
+            }
+        }
+        // At boot, the server often listens before Wi-Fi provides an address.
+        if (!readyReported && g_listener >= 0 && watch.address != 0) {
+            readyReported = true;
+            if (g_readyCallback != NULL) {
+                g_readyCallback(watch.address, g_port);
             }
         }
 

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "platform.h"
@@ -16,6 +17,9 @@ static struct sockaddr_in local;
 static int client = -1;
 static PlatNetSample sample = {.address = 1, .watchingEvents = true};
 static bool monitor = true;
+static bool startOffline;
+static unsigned readyCalls;
+static uint32_t readyAddress;
 
 uint64_t testNowMs(void) {
     return nowMs;
@@ -36,6 +40,12 @@ int testListen(uint16_t port, int* error) {
     assert(local.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
     listens++;
     return fd;
+}
+
+static void countReady(uint32_t address, uint16_t port) {
+    (void)port; // The test listens on an ephemeral port that serverRun ignores.
+    readyCalls++;
+    readyAddress = address;
 }
 
 static void sendText(const char* text) {
@@ -73,12 +83,31 @@ static void checkResponse(const char* watch, unsigned refreshes) {
     client = -1;
 }
 
+// The server listens without an address first, then Wi-Fi connects.
+static int pollOfflineStart(int timeoutMs) {
+    static unsigned step;
+    switch (step++) {
+    case 0:
+        assert(listens == 1 && readyCalls == 0);
+        sample.address = 7;
+        nowMs += timeoutMs;
+        return 0;
+    default:
+        assert(listens == 2 && readyCalls == 1 && readyAddress == 7);
+        exit(0);
+    }
+}
+
 int testPoll(struct pollfd* fds, size_t count, int timeoutMs) {
     static unsigned step;
     assert(timeoutMs > 0 && timeoutMs <= 1000);
+    if (startOffline) {
+        return pollOfflineStart(timeoutMs);
+    }
     switch (step++) {
     case 0:
         assert(listens == 1);
+        assert(readyCalls == 1 && readyAddress == 1);
         startRequest();
         break;
     case 1:
@@ -136,6 +165,8 @@ int testPoll(struct pollfd* fds, size_t count, int timeoutMs) {
         assert(nowMs <= 69000);
         if (listens == 7) {
             assert(nowMs == 69000);
+            // Reopened listeners and a new address must not notify again.
+            assert(readyCalls == 1);
             puts("network recovery checks passed");
             exit(0);
         }
@@ -150,5 +181,17 @@ int testPoll(struct pollfd* fds, size_t count, int timeoutMs) {
 
 int main(void) {
     alarm(5);
+    serverSetReadyCallback(countReady);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        alarm(5); // A child does not inherit the pending alarm.
+        startOffline = true;
+        sample.address = 0;
+        return serverRun(0, 0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     return serverRun(0, 0);
 }
