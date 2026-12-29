@@ -126,7 +126,7 @@ build/launcher/main.elf: launcher/main.c Makefile
 
 build/launcher/app.nacp: Makefile
 	mkdir -p $(@D)
-	$(NACPTOOL) --create "WebFile Manager" "sw2-webfile-manager" "0.1.0" $@
+	$(NACPTOOL) --create "WebFile Manager" "sw2-webfile-manager" "0.2.0" $@
 
 build/sw2-webfile-manager.nro: build/launcher/main.elf build/launcher/app.nacp $(LAUNCHER_ICON)
 	$(ELF2NRO) $< $@ --nacp=$(word 2,$^) --icon=$(LAUNCHER_ICON)
