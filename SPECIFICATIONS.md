@@ -2,7 +2,7 @@
 
 A Switch 2 owner should be able to open a browser on a phone, tablet or computer, find a file on the console and transfer it without installing a client. The explorer should make it clear where the user can write and where they can only browse and download.
 
-This document describes the V1 target. The current implementation covers SD file management, browsing and editing game save files (upload, folders, rename, move within a save, delete), single-file downloads, plus `/api/health`. Multi-file ZIP downloads, the raw internal volumes and batch save restore are not implemented yet. See the [README](README.md) for build instructions and current status.
+This document describes the V1 target. The current implementation covers SD file management, browsing and editing game save files (upload, folders, rename, move within a save, delete), single-file and folder ZIP downloads, read-only internal volumes, plus `/api/health`. One ZIP of several selected entries and batch save restore are not implemented yet. See the [README](README.md) for build instructions and current status.
 
 When requirements conflict, protect the console first. Keep the explorer easy to use and preserve the agreed file operations before optimizing transfer speed.
 

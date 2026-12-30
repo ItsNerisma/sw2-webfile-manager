@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "archive.h"
 #include "assets.h"
 #include "http.h"
 #include "sw2log.h"
@@ -29,6 +30,7 @@
 #define PORT_FALLBACK_COUNT 4u
 #define LIST_MAX_ENTRIES 512u
 #define TEXT_PREVIEW_MAX_BYTES (256u * 1024u)
+#define ARCHIVE_NAME_BYTES 256u
 
 #define STAGING_DIR "/.webfile-manager"
 #define STAGING_TEMP "/.webfile-manager/upload.tmp"
@@ -66,6 +68,8 @@ typedef struct {
     bool uploadIsSave;
     SaveUpload* saveUpload;
     char uploadPath[POLICY_PATH_MAX];
+    Archive* archive;
+    int archiveVolume; // The Volume the archive reads from.
 } Connection;
 
 typedef struct {
@@ -518,6 +522,8 @@ static void connectionReset(Connection* connection) {
         (void)platFileClose(connection->file);
         connection->file = NULL;
     }
+    archiveClose(connection->archive);
+    connection->archive = NULL;
     if (connection->uploadInProgress && !connection->uploadIsSave) {
         (void)platDeleteFile(STAGING_TEMP);
     }
@@ -953,10 +959,10 @@ static void handleList(Connection* connection, Volume vol) {
         // A read-only filesystem volume is browse-only, so every file is
         // downloadable as raw bytes.
         const bool canDownload =
-            !entry->isDir && (volumeIsRoFs(vol) ? true
-                              : save            ? saveCanDownload(child)
-                                                : policyCanDownload(child));
-        const bool canView = canDownload && policyCanViewText(child);
+            volumeIsRoFs(vol) ? true
+            : save            ? entry->isDir || saveCanDownload(child)
+                              : policyCanDownload(child);
+        const bool canView = !entry->isDir && canDownload && policyCanViewText(child);
         if (!firstEntry) {
             ok = httpBufAppendString(&body, ",");
         }
@@ -1007,6 +1013,28 @@ static void sanitizeAsciiFilename(const char* name, char* out,
         out[written++] = (char)c;
     }
     out[written] = '\0';
+}
+
+static bool buildAttachmentHeaders(HttpBuffer* headers, const char* name,
+                                   const char* contentType, uint64_t size) {
+    char encoded[POLICY_PATH_MAX * 3u];
+    if (!httpUrlEncode(name, encoded, sizeof(encoded))) {
+        return false;
+    }
+    char ascii[128];
+    sanitizeAsciiFilename(name, ascii, sizeof(ascii));
+    return httpBufAppendFormat(
+        headers,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %llu\r\n"
+        "Content-Disposition: attachment; filename=\"%s\"; "
+        "filename*=UTF-8''%s\r\n"
+        "Connection: close\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "\r\n",
+        contentType, (unsigned long long)size, ascii, encoded);
 }
 
 static void sendText(Connection* connection, PlatFile* file, int64_t size);
@@ -1085,32 +1113,10 @@ static void handleFileRead(Connection* connection, Volume vol, bool preview) {
         sendText(connection, file, size);
         return;
     }
-    const char* base = policyBaseName(path);
-    char encoded[POLICY_PATH_MAX * 3u];
-    if (!httpUrlEncode(base, encoded, sizeof(encoded))) {
-        (void)platFileClose(file);
-        sendError(connection, 500, "name_too_long",
-                  "Cannot encode the file name.");
-        return;
-    }
-    char ascii[128];
-    sanitizeAsciiFilename(base, ascii, sizeof(ascii));
-
     HttpBuffer headers;
     httpBufInit(&headers);
-    const bool ok = httpBufAppendFormat(
-        &headers,
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/octet-stream\r\n"
-        "Content-Length: %lld\r\n"
-        "Content-Disposition: attachment; filename=\"%s\"; "
-        "filename*=UTF-8''%s\r\n"
-        "Connection: close\r\n"
-        "Cache-Control: no-store\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "\r\n",
-        (long long)size, ascii, encoded);
-    if (!ok) {
+    if (!buildAttachmentHeaders(&headers, policyBaseName(path),
+                                "application/octet-stream", (uint64_t)size)) {
         httpBufFree(&headers);
         (void)platFileClose(file);
         sendError(connection, 500, "response_failed",
@@ -1124,6 +1130,202 @@ static void handleFileRead(Connection* connection, Volume vol, bool preview) {
     connection->fileOffset = 0;
     connection->chunkLength = 0;
     connection->chunkSent = 0;
+    sendResponse(connection, &headers);
+}
+
+/* ----- Folder archives ----- */
+
+static PlatStatus archiveListDir(void* context, const char* dir,
+                                 PlatDirVisitor visit, void* visitContext) {
+    const Volume vol = (Volume)*(const int*)context;
+    if (vol == VOL_SAVE) {
+        bool truncated = false;
+        const PlatStatus status = saveList(dir, visit, visitContext, &truncated);
+        // A partial scan would silently leave saves out of the ZIP.
+        return status == PLAT_OK && truncated ? PLAT_UNAVAILABLE : status;
+    }
+    return volumeIsRoFs(vol)
+               ? platRoDirVisit(roVolumeOf(vol), dir, visit, visitContext)
+               : platDirVisit(dir, visit, visitContext);
+}
+
+static PlatStatus archiveOpenFile(void* context, const char* path, PlatFile** out) {
+    const Volume vol = (Volume)*(const int*)context;
+    if (vol == VOL_SAVE) {
+        int64_t size = 0;
+        return saveOpenRead(path, out, &size);
+    }
+    return volumeIsRoFs(vol) ? platRoOpenRead(roVolumeOf(vol), path, out)
+                             : platFileOpenRead(path, out);
+}
+
+// SD folders hold back the same entries as single-file downloads do.
+static bool archiveIncludesSd(void* context, const char* path) {
+    (void)context;
+    return policyCanDownload(path);
+}
+
+static int64_t archiveModifiedSd(void* context, const char* path) {
+    (void)context;
+    return platFileTimes(path).modified;
+}
+
+// Names the ZIP after the folder. A save folder keeps the game and profile IDs,
+// which the folder name alone would lose.
+static void archiveName(Volume vol, const char* path, char out[ARCHIVE_NAME_BYTES]) {
+    const bool root = strcmp(path, "/") == 0;
+    const bool joined = !root && vol == VOL_SAVE && strlen(path + 1) < ARCHIVE_NAME_BYTES;
+    const char* name = root     ? volumeIdString(vol)
+                       : joined ? path + 1
+                                : policyBaseName(path);
+    // A single path component is at most 255 bytes, so it always fits.
+    const size_t length = strnlen(name, ARCHIVE_NAME_BYTES - 1);
+    memcpy(out, name, length);
+    out[length] = '\0';
+    for (char* p = out; joined && *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '-';
+        }
+    }
+}
+
+static void sendArchiveError(Connection* connection, ArchiveError error,
+                             PlatStatus status, const char* failedPath) {
+    char message[POLICY_PATH_MAX + 96];
+    switch (error) {
+    case ARCHIVE_TOO_LARGE:
+        sendError(connection, 413, "too_large",
+                  "This folder has too many files for one download. "
+                  "Download its subfolders separately.");
+        return;
+    case ARCHIVE_BAD_NAME:
+        snprintf(message, sizeof(message),
+                 "A name in %s cannot be downloaded. Nothing was sent.", failedPath);
+        sendError(connection, 500, "unsupported_name", message);
+        return;
+    case ARCHIVE_SOURCE_FAILED:
+        snprintf(message, sizeof(message),
+                 "Cannot read %s. Close the game if this is a save, "
+                 "or download the other folders separately.", failedPath);
+        sendErrorJsonRaw(connection, statusForPlat(status), "archive_failed",
+                         message, platLastRaw());
+        return;
+    default:
+        sendError(connection, 500, "out_of_memory", "Cannot prepare the folder.");
+        return;
+    }
+}
+
+// With check=1, reports whether the folder can be downloaded, so the page can
+// show an error instead of letting the browser save it as a file.
+static void handleArchive(Connection* connection, Volume vol) {
+    char path[POLICY_PATH_MAX];
+    bool checkOnly = false;
+    bool checkValid = false;
+    (void)queryBoolParam(&connection->request, "check", &checkOnly, &checkValid);
+    if (!requirePathParam(&connection->request, path, sizeof(path)) || !checkValid) {
+        sendError(connection, 400, "invalid_path", "Missing or invalid path.");
+        return;
+    }
+    if (vol == VOL_SD && policyIsHidden(path)) {
+        sendError(connection, 404, "not_found", "No such directory.");
+        return;
+    }
+    if (vol == VOL_SD && !policyCanDownload(path)) {
+        sendError(connection, 403, "download_forbidden", "This location is browse-only.");
+        return;
+    }
+    if (g_transferConn != -1) {
+        sendError(connection, 503, "busy", "Another transfer is already in progress.");
+        return;
+    }
+
+    PlatStat stat;
+    PlatStatus status;
+    if (vol == VOL_SAVE) {
+        status = saveStat(path, &stat);
+        if (status != PLAT_OK) {
+            sendSaveError(connection, status);
+            return;
+        }
+    } else {
+        if (volumeIsRoFs(vol) && !roEnsureOpen(roVolumeOf(vol))) {
+            sendErrorJsonRaw(connection, 503, "volume_unavailable",
+                             "This volume is not available.",
+                             g_roOpenRc[roVolumeOf(vol)]);
+            return;
+        }
+        if (vol == VOL_SD && !sdEnsureOpen()) {
+            sendErrorJsonRaw(connection, 503, "sd_unavailable",
+                             "The SD card is not available.", g_sdOpenRc);
+            return;
+        }
+        status = volumeIsRoFs(vol) ? platRoStat(roVolumeOf(vol), path, &stat)
+                                   : platStat(path, &stat);
+        if (status == PLAT_NOT_FOUND) {
+            sendError(connection, 404, "not_found", "No such directory.");
+            return;
+        }
+        if (status != PLAT_OK) {
+            sendPlatError(connection, status, "archive_failed", "Cannot open the directory.");
+            return;
+        }
+    }
+    if (!stat.isDir) {
+        sendError(connection, 400, "not_directory", "Path is not a directory.");
+        return;
+    }
+
+    connection->archiveVolume = (int)vol;
+    const ArchiveSource source = {
+        .list = archiveListDir,
+        .open = archiveOpenFile,
+        .include = vol == VOL_SD ? archiveIncludesSd : NULL,
+        .modified = vol == VOL_SD ? archiveModifiedSd : NULL,
+        .context = &connection->archiveVolume,
+    };
+    char name[ARCHIVE_NAME_BYTES];
+    archiveName(vol, path, name);
+    Archive* archive = NULL;
+    char failedPath[POLICY_PATH_MAX];
+    const ArchiveError error =
+        archiveOpen(&source, path, strcmp(path, "/") == 0 ? NULL : name,
+                    &archive, &status, failedPath);
+    // A large tree takes a while to list. Don't count that as a stalled client.
+    connection->lastActivityMs = platNowMs();
+    if (error != ARCHIVE_OK) {
+        sendArchiveError(connection, error, status, failedPath);
+        return;
+    }
+
+    if (checkOnly) {
+        const uint64_t bytes = archiveSize(archive);
+        archiveClose(archive);
+        HttpBuffer body;
+        httpBufInit(&body);
+        httpBufAppendFormat(&body, "{\"bytes\":%llu}", (unsigned long long)bytes);
+        sendJsonBody(connection, 200, &body);
+        return;
+    }
+    char fileName[sizeof(name) + 4];
+    snprintf(fileName, sizeof(fileName), "%s.zip", name);
+    HttpBuffer headers;
+    httpBufInit(&headers);
+    if (!buildAttachmentHeaders(&headers, fileName, "application/zip",
+                                archiveSize(archive))) {
+        httpBufFree(&headers);
+        archiveClose(archive);
+        sendError(connection, 500, "response_failed", "Cannot build the response.");
+        return;
+    }
+    g_transferConn = connIndex(connection);
+    connection->archive = archive;
+    connection->chunkLength = 0;
+    connection->chunkSent = 0;
+    if (vol == VOL_SAVE) {
+        // Blocks save edits while the files are read.
+        connection->saveDeadlineMs = platNowMs() + SAVE_MOUNT_TIMEOUT_MS;
+    }
     sendResponse(connection, &headers);
 }
 
@@ -2089,6 +2291,7 @@ enum {
     EP_LIST,
     EP_DOWNLOAD,
     EP_TEXT,
+    EP_ARCHIVE,
     EP_UPLOAD,
     EP_FOLDER,
     EP_RENAME,
@@ -2114,6 +2317,7 @@ static const Endpoint g_endpoints[EP_COUNT] = {
     [EP_LIST] = {"/api/list", "GET"},
     [EP_DOWNLOAD] = {"/api/download", "GET"},
     [EP_TEXT] = {"/api/text", "GET"},
+    [EP_ARCHIVE] = {"/api/archive", "GET"},
     [EP_UPLOAD] = {"/api/upload", "POST"},
     [EP_FOLDER] = {"/api/folder", "POST"},
     [EP_RENAME] = {"/api/rename", "POST"},
@@ -2248,6 +2452,9 @@ static void handleRequest(Connection* connection, size_t headerBytes) {
     case EP_TEXT:
         handleFileRead(connection, vol, index == EP_TEXT);
         break;
+    case EP_ARCHIVE:
+        handleArchive(connection, vol);
+        break;
     case EP_UPLOAD:
         handleUpload(connection, headerBytes, save);
         break;
@@ -2332,7 +2539,8 @@ static void handleSendHeader(Connection* connection) {
         }
     }
     httpBufFree(&connection->outgoing);
-    if (connection->file != NULL || connection->chunkLength > 0) {
+    if (connection->file != NULL || connection->archive != NULL ||
+        connection->chunkLength > 0) {
         connection->state = CONN_SEND_FILE;
     } else {
         connectionReset(connection);
@@ -2356,6 +2564,23 @@ static void handleSendFile(Connection* connection) {
         if (connection->chunkSent < connection->chunkLength) {
             return;
         }
+    }
+    if (connection->archive != NULL) {
+        size_t length = 0;
+        const PlatStatus status =
+            archiveRead(connection->archive, g_ioBuffer, IO_BUFFER_BYTES, &length);
+        if (status != PLAT_OK) {
+            // Closing short of Content-Length marks the download as failed.
+            logLine("webfile: folder download aborted status=%d rc=0x%08x",
+                    (int)status, (unsigned)platLastRaw());
+        }
+        if (status != PLAT_OK || length == 0) {
+            connectionReset(connection);
+            return;
+        }
+        connection->chunkLength = length;
+        connection->chunkSent = 0;
+        return;
     }
     if (connection->file == NULL || connection->fileOffset >= connection->fileSize) {
         connectionReset(connection);

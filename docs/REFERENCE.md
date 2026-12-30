@@ -18,6 +18,7 @@ Under `save:/`, choose a game by application ID, then a container. A game's Acco
 
 - embedded web interface served entirely by the NSO (no Internet access needed)
 - SD card capacity, directory listing, single-file download
+- Download a folder from any location as a ZIP with its subfolders, empty ones included. The console lists the whole folder first, then produces the ZIP while sending it, without compression or a temporary file. SD files keep their modification date in UTC. A ZIP of `save:/` or of a game includes all the saves below it.
 - Drop files or folders onto the page to send them to the current folder, or select **Upload** to choose files. A dropped folder keeps its subfolders and merges into an existing folder of the same name. The browser asks before replacing existing files.
 - Copy the path of the current folder, or of any listed file or folder, such as `sd:/switch/app.nro`.
 - SD file upload in 64 KiB chunks with 64 MiB kept free, staged before replacement
@@ -28,11 +29,13 @@ Under `save:/`, choose a game by application ID, then a container. A game's Acco
 - `/api/health` for startup diagnostics when stdout is not visible
 - kaiHEN supplies the SM proxy and FS root. `smStage` and `smResult` are zero because only the legacy build performs the loader handshake. Plugin readiness does not imply a working network; check `/api/health` separately.
 
-Not implemented yet: multi-file ZIP downloads, resumable uploads, and the
+Not implemented yet: one ZIP of several selected entries, resumable uploads, and the
 dedicated Album view. Only one transfer runs at a time; browsing SD and small API
 requests remain responsive during a transfer.
 
 Host tests cover path policy, HTTP parsing and the full request flow. On
+console, ZIPs of small SD and `internal:/` folders have been downloaded; save
+folders and very large folders have not. On
 console, SD file management, save edits, the read-only volumes and the HOME Menu
 launcher have been confirmed by hand. A failed save commit has not been
 tested. A successful build alone does not prove that a new
@@ -46,7 +49,7 @@ version starts on the console.
   rejected).
 - `sd:/Nintendo/` is read-only; only `Nintendo/Album` is listed. Other children
   (`Contents`, `save`, …) are hidden and refused, and Album files cannot be
-  downloaded in this build.
+  downloaded in this build. Folder ZIPs leave it out.
 - `.webfile-manager/` is the SD staging directory: hidden and refused for
   every client operation. Save uploads use reserved temporary names inside the
   selected save instead.

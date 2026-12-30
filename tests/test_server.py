@@ -2,6 +2,7 @@
 """Integration checks for the host build of the SD file manager server."""
 
 import http.client
+import io
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 
@@ -152,6 +154,119 @@ def run_save_diagnostic(binary, root):
     many = probe("many")
     check(many["count"] == many["scanned"] == 64 and many["truncated"]
           and not many["complete"], "bound save enumeration across batches")
+
+
+def fetch_zip(port, path, volume="sd"):
+    url = f"/api/archive?path={quote(path)}&volume={volume}"
+    status, plan, _ = json_request(port, "GET", url + "&check=1")
+    check(status == 200, f"archive check {volume}:{path}: {status} {plan}")
+    status, headers, data = request(port, "GET", url)
+    check(status == 200 and headers.get("Content-Type") == "application/zip",
+          f"archive {volume}:{path}: {status} {data[:200]!r}")
+    check(int(headers["Content-Length"]) == len(data) == plan["bytes"],
+          f"announced ZIP size {volume}:{path}: {plan} {len(data)}")
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    check(archive.testzip() is None, f"ZIP checksums {volume}:{path}")
+    contents = {name: archive.read(name) for name in archive.namelist()}
+    check(len(contents) == len(archive.namelist()), "no duplicate ZIP names")
+    return contents, headers, archive
+
+
+def run_archives(binary):
+    root = Path(tempfile.mkdtemp(prefix="webfile-zip-"))
+    try:
+        (root / "music" / "live" / "empty").mkdir(parents=True)
+        big = os.urandom(300 * 1024 + 7)
+        (root / "music" / "big.bin").write_bytes(big)
+        (root / "music" / "zero").write_bytes(b"")
+        (root / "music" / "live" / "été 音.txt").write_bytes(b"live\n")
+        os.utime(root / "music" / "big.bin", (1700000000, 1700000000))
+        (root / "main").write_bytes(b"loader")
+        (root / "Nintendo" / "Album").mkdir(parents=True)
+        (root / "Nintendo" / "Album" / "photo.jpg").write_bytes(b"jpeg")
+        (root / ".webfile-manager").mkdir()
+        (root / ".webfile-manager" / "secret").write_bytes(b"server only")
+        (root / "crowd").mkdir()
+
+        server = Server(binary, root, free_port())
+        try:
+            port = server.port
+            expected = {
+                "music/": b"", "music/big.bin": big, "music/zero": b"",
+                "music/live/": b"", "music/live/empty/": b"",
+                "music/live/été 音.txt": b"live\n",
+            }
+            contents, headers, archive = fetch_zip(port, "/music")
+            check(contents == expected, f"folder ZIP contents: {sorted(contents)}")
+            check('filename="music.zip"' in headers["Content-Disposition"], "ZIP name")
+            check(archive.getinfo("music/big.bin").date_time == (2023, 11, 14, 22, 13, 20),
+                  "SD modification time in UTC")
+
+            contents, headers, _ = fetch_zip(port, "/")
+            check(contents == {**expected, "main": b"loader", "crowd/": b""},
+                  f"SD root ZIP leaves out staging and Nintendo: {sorted(contents)}")
+            check('filename="sd.zip"' in headers["Content-Disposition"], "root ZIP name")
+
+            status, listing, _ = json_request(port, "GET", "/api/list?path=/")
+            entries = {e["name"]: e for e in listing["entries"]}
+            check(entries["music"]["canDownload"] is True
+                  and entries["music"]["canView"] is False, "folder downloadable")
+            check(entries["Nintendo"]["canDownload"] is False, "Nintendo folder not downloadable")
+
+            for path, expected_status, code in (
+                ("/Nintendo", 403, "download_forbidden"),
+                ("/Nintendo/Album", 403, "download_forbidden"),
+                ("/.webfile-manager", 404, "not_found"),
+                ("/missing", 404, "not_found"),
+                ("/main", 400, "not_directory"),
+                ("/../x", 400, "invalid_path"),
+            ):
+                for extra in ("", "&check=1"):
+                    status, payload, _ = json_request(
+                        port, "GET", "/api/archive?path=" + quote(path) + extra)
+                    check(status == expected_status and payload["error"]["code"] == code,
+                          f"archive refusal {path}: {status} {payload}")
+
+            # A download in progress owns the transfer buffer.
+            with open(root / "slow.bin", "wb") as handle:
+                handle.truncate(64 * 1024 * 1024)
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            sock.sendall(b"GET /api/archive?path=/ HTTP/1.1\r\nHost: x\r\n\r\n")
+            check(sock.recv(1024).startswith(b"HTTP/1.1 200"), "slow ZIP started")
+            status, payload, _ = json_request(port, "GET", "/api/archive?path=/music")
+            check(status == 503 and payload["error"]["code"] == "busy", "one transfer at a time")
+            sock.close()
+
+            # A file that shrinks mid-download cuts the response short.
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            for _ in range(100):
+                status, payload, _ = json_request(port, "GET", "/api/archive?path=/music&check=1")
+                if status == 200:
+                    break
+                time.sleep(0.05)
+            sock.sendall(b"GET /api/archive?path=/ HTTP/1.1\r\nHost: x\r\n\r\n")
+            raw = sock.recv(1024)
+            os.truncate(root / "slow.bin", 0)
+            while chunk := sock.recv(65536):
+                raw += chunk
+            head, _, body = raw.partition(b"\r\n\r\n")
+            announced = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+            check(len(body) < announced, f"shrunk file truncates the ZIP: {len(body)} {announced}")
+            sock.close()
+            (root / "slow.bin").unlink()
+
+            for index in range(4096):
+                (root / "crowd" / f"{index:04d}").touch()
+            status, payload, _ = json_request(port, "GET", "/api/archive?path=/crowd&check=1")
+            check(status == 413 and payload["error"]["code"] == "too_large",
+                  f"entry limit: {status} {payload}")
+            (root / "crowd" / "4095").unlink()
+            contents, _, _ = fetch_zip(port, "/crowd")
+            check(len(contents) == 4096, "largest folder downloads in full")
+        finally:
+            server.stop()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def run(root, port, pid):
@@ -590,8 +705,9 @@ def run_save_volume(binary, root):
             check(status == 200 and data == expected, f"{label}: {status} {data!r}")
 
         def check_read_only(entry, label):
-            flags = ("canWrite", "canDownload", "canView")
-            check(entry["type"] == "dir" and all(entry[k] is False for k in flags), f"{label}: {entry}")
+            check(entry["type"] == "dir" and entry["canDownload"] is True
+                  and entry["canWrite"] is False and entry["canView"] is False,
+                  f"{label}: {entry}")
 
         env = {"WEBFILE_SAVE_FIXTURE": "mixed", "WEBFILE_SAVE_ROOT": str(save_root)}
         server = Server(binary, root, free_port(), env)
@@ -636,7 +752,7 @@ def run_save_volume(binary, root):
                 ("readme.txt", {"canDownload": True, "canView": True}),
                 ("settings", {"canDownload": True, "canView": True}),
                 ("game.nso", {"canDownload": True, "canView": False}),
-                ("nested", {"type": "dir", "canWrite": True, "canDownload": False, "canView": False}),
+                ("nested", {"type": "dir", "canWrite": True, "canDownload": True, "canView": False}),
             ):
                 check(all(entries[name].get(k) == v for k, v in expected.items()), f"save {name}: {entries[name]}")
             for path, expected in (
@@ -855,6 +971,13 @@ def run_other_saves(binary, root):
             check(status == 200 and names == sorted([SAVE_UID_ONE, "bcat", "device", "cache-0"]),
                   f"other-saves containers: {status} {names}")
 
+            # Downloading from the top walks every container of every game.
+            contents, _, _ = fetch_zip(port, "/", "save")
+            check(contents[f"{SAVE_APP}/bcat/delivery.bin"] == b"bcat-data"
+                  and contents[f"{SAVE_APP}/cache-0/cache.dat"] == b"cache-data"
+                  and f"{SAVE_APP}/{SAVE_UID_ONE}/" in contents,
+                  f"save root ZIP: {sorted(contents)}")
+
             # The Account container stays read-write; the others are read-only.
             status, acc, _ = json_request(port, "GET", api("list", f"/{SAVE_APP}/{SAVE_UID_ONE}"))
             check(status == 200 and acc["canCreate"] is True,
@@ -873,6 +996,12 @@ def run_other_saves(binary, root):
                       f"{container} read-only listing: {status} {body}")
                 got, _, data = request(port, "GET", api("download", f"{base}/{filename}"))
                 check(got == 200 and data == payload, f"{container} download: {got} {data!r}")
+                contents, headers, _ = fetch_zip(port, base, "save")
+                stem = f"{SAVE_APP}-{container}"
+                check(contents[f"{stem}/{filename}"] == payload,
+                      f"{container} ZIP: {sorted(contents)}")
+                check(f'filename="{stem}.zip"' in headers["Content-Disposition"],
+                      f"{container} ZIP keeps the game ID")
 
                 # Every write to a read-only container is refused.
                 for method, endpoint, extra, reqbody in (
@@ -930,8 +1059,7 @@ def run_internal_volume(binary, root):
                                  "boot.bin", "readme.txt", "Nintendo"},
                   f"internal root lists the whole tree: {sorted(names)}")
             for name, entry in names.items():
-                is_dir = entry["type"] == "dir"
-                check(entry["canWrite"] is False and entry["canDownload"] is (not is_dir),
+                check(entry["canWrite"] is False and entry["canDownload"] is True,
                       f"internal entry {name} read-only: {entry}")
             check(names["readme.txt"]["canView"] is True, "internal text preview offered")
             check(names["boot.bin"]["canView"] is False, "internal binary not previewable")
@@ -945,6 +1073,14 @@ def run_internal_volume(binary, root):
             check(status == 200 and data == b"\x00raw-nca", f"internal download raw bytes: {status}")
             status, _, data = request(port, "GET", api("text", "/readme.txt"))
             check(status == 200 and data == b"user note\n", f"internal text preview: {status}")
+
+            contents, headers, _ = fetch_zip(port, "/", "internal")
+            check(contents["Contents/registered/0.nca"] == b"\x00raw-nca"
+                  and contents["Nintendo/inside.bin"] == b"still visible"
+                  and contents["saveMeta/"] == b"",
+                  f"internal ZIP keeps the whole tree: {sorted(contents)}")
+            check('filename="internal.zip"' in headers["Content-Disposition"],
+                  "internal ZIP name")
 
             # Every mutating path is refused at the volume boundary.
             for method, endpoint, body in (
@@ -1046,6 +1182,7 @@ def main():
         (root / ".webfile-manager" / "existing.txt").write_bytes(b"server only")
 
         run_save_diagnostic(binary, root)
+        run_archives(binary)
         port = free_port()
         server = Server(binary, root, port)
         try:

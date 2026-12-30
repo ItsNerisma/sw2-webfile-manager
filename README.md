@@ -58,7 +58,9 @@ Open the destination folder, then drop files or whole folders onto the page. You
 
 ### Download and read files
 
-Use the download button on a file's row. Files download one at a time, and folders cannot be downloaded.
+Use the download button on a file's or folder's row, including in the read-only locations. A folder arrives as one ZIP that keeps its subfolders. Only one download runs at a time.
+
+One ZIP holds up to 4096 files and folders. For a larger folder, download its subfolders separately. The files are not compressed, so the ZIP is about as large as the folder.
 
 Click a text file or a log to read it in the browser. The preview shows the first 256 KiB.
 
@@ -88,7 +90,7 @@ Each change is written to the save before the page reports success.
 
 The internal locations hold raw data, often encrypted. They are useful for a backup, not for reading files directly.
 
-On the SD card, `/kaihen`, `/main` and `/main.npdm` are read-only. In `/Nintendo`, only the album is listed, and its files cannot be downloaded.
+On the SD card, `/kaihen`, `/main` and `/main.npdm` are read-only. In `/Nintendo`, only the album is listed, and its files cannot be downloaded. A ZIP of the whole card leaves `/Nintendo` out.
 
 ## Update or remove the plugin
 

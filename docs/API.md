@@ -47,6 +47,12 @@ Download a file:
 curl -o notes.txt 'http://192.168.1.20:7777/api/download?path=/switch/notes.txt'
 ```
 
+Download a folder as a ZIP:
+
+```sh
+curl -o switch.zip 'http://192.168.1.20:7777/api/archive?path=/switch'
+```
+
 Delete a file, or a folder and everything in it, without confirmation:
 
 ```sh
@@ -62,6 +68,7 @@ curl -X DELETE 'http://192.168.1.20:7777/api/file?path=/switch/notes.txt'
 | `GET /api/list` | `path` | Lists a folder |
 | `GET /api/download` | `path` | Downloads a file |
 | `GET /api/text` | `path` | Returns the first 256 KiB of a UTF-8 text file |
+| `GET /api/archive` | `path`, `check=1` to only check | Downloads a folder as a ZIP. With `check=1`, returns `{"bytes": …}`, the size of the ZIP |
 | `POST /api/upload` | `path`, `overwrite=1` to replace | Writes the request body to a file |
 | `POST /api/folder` | `path` | Creates a folder |
 | `POST /api/rename` | `path`, `name` | Renames an entry within its folder |
@@ -73,6 +80,7 @@ curl -X DELETE 'http://192.168.1.20:7777/api/file?path=/switch/notes.txt'
 - **Uploads** need a `Content-Length` header, which curl adds for you. The destination folder must exist.
 - **Times** are Unix timestamps in seconds, or `null` when unknown.
 - **`truncated`** is `true` when a listing is incomplete. A listing holds up to 512 entries.
+- **Folder ZIPs** store files without compression and hold up to 4096 files and folders, with 256 KiB of paths. They leave out what `/api/download` refuses. If a folder cannot be listed, nothing is sent. If a file cannot be read after the download has started, the response stops short of its `Content-Length`.
 
 ## Choose a location
 
@@ -106,6 +114,7 @@ A `result` field is added when the console itself returned an error code.
 | `403` | Read-only or protected location, or `/api/text` on a file that is not text |
 | `404` | No such file, or the destination folder does not exist |
 | `409` | The destination already exists |
+| `413` | The folder is too large for one ZIP |
 | `503` | Location unavailable, or another transfer is running: try again later |
 | `507` | Not enough free space |
 

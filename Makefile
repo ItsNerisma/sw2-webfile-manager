@@ -18,7 +18,7 @@ CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
           -I$(SDK)/include -Isrc $(SW2LOG_CFLAGS)
 
-NX_SOURCES := src/server.c src/http.c src/policy.c src/saves.c src/platform_nx.c
+NX_SOURCES := src/server.c src/archive.c src/http.c src/policy.c src/saves.c src/platform_nx.c
 KAIHEN_REPO := https://github.com/ouncebrew/kaihen.git
 KAIHEN_DIR := build/deps/kaihen-main
 KAIHEN_REV := build/deps/kaihen.rev
@@ -35,8 +35,8 @@ WEB_OBJECT := build/web_assets.o
 HOST_CC ?= cc
 HOST_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
                -D_FILE_OFFSET_BITS=64 -Isrc $(SW2LOG_CFLAGS)
-HOST_CORE_SOURCES := src/server.c src/http.c src/policy.c src/platform_host.c \
-                     src/saves.c
+HOST_CORE_SOURCES := src/server.c src/archive.c src/http.c src/policy.c \
+                     src/platform_host.c src/saves.c
 HOST_SERVER := build/host/host_server
 HOST_TEST_POLICY := build/host/test_policy
 HOST_TEST_HTTP := build/host/test_http

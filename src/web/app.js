@@ -127,6 +127,10 @@
         return apiUrl("/api/download", { volume: volumeId, path: path });
     }
 
+    function archiveUrl(volumeId, path, check) {
+        return apiUrl("/api/archive", { volume: volumeId, path: path, check: check ? "1" : undefined });
+    }
+
     function textUrl(volumeId, path) {
         return apiUrl("/api/text", { volume: volumeId, path: path });
     }
@@ -471,11 +475,42 @@
         els.volumes.replaceChildren(row);
     }
 
+    // The browser would save an error reply as the file, so check before downloading.
+    async function downloadFolder(volumeId, path) {
+        setStatus("Preparing the ZIP…");
+        try {
+            await fetchChecked(archiveUrl(volumeId, path, true));
+        } catch (error) {
+            setStatus(error.message || "Cannot download this folder.", true);
+            return;
+        }
+        setStatus("");
+        const link = element("a");
+        link.href = archiveUrl(volumeId, path);
+        link.download = "";
+        document.body.append(link);
+        link.click();
+        link.remove();
+    }
+
     function downloadLink(entry, withLabel) {
         const link = element("a", withLabel ? "button primary" : "quiet");
-        link.href = downloadUrl(state.volumeId, joinPath(state.path, entry.name));
-        link.download = entry.name;
+        const volumeId = state.volumeId;
+        const path = joinPath(state.path, entry.name);
         link.title = "Download " + entry.name;
+        if (entry.type === "dir") {
+            link.title += " as a ZIP";
+            link.href = archiveUrl(volumeId, path);
+            link.onclick = event => {
+                event.preventDefault();
+                // The status line is hidden behind an open dialog.
+                els.details.close();
+                downloadFolder(volumeId, path);
+            };
+        } else {
+            link.href = downloadUrl(volumeId, path);
+            link.download = entry.name;
+        }
         link.setAttribute("aria-label", link.title);
         link.append(icon("download"));
         if (withLabel) link.append("Download");

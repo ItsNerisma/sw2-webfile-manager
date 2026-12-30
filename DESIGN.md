@@ -96,9 +96,8 @@ No console interaction was performed while writing this design.
 - Use one cooperative event-loop thread for HTTP, storage jobs and transfers.
   If G2 fails, stop and revisit before implementing a threaded fallback.
 - Upload files as bounded HTTP chunks carrying an explicit offset and CRC32.
-- Build multi-file downloads as forward-only ZIP64 streams, store-only at
-  first, using a pinned callback-based miniz release. No temporary archive on
-  storage.
+- Build folder downloads as forward-only ZIP64 streams, store-only, with the
+  small writer in `src/archive.c`. No temporary archive on storage.
 - Expose `sd:/main` and `sd:/main.npdm` as visible read-only entries; reserve
   both root names whether absent or present.
 - Keep `sd:/Nintendo/` read-only. Only `Nintendo/Album` is visible; hide
@@ -237,7 +236,7 @@ These are initial constants, tuned by host tests and target measurements:
 | Request body | `Content-Length` required; chunked request bodies rejected |
 | Idle connection timeout | 10 s between requests, 30 s without progress during a transfer |
 | Listing page | 200 entries with continuation cursor |
-| ZIP entries / total path bytes | 1024 / 256 KiB, checked before response headers |
+| ZIP entries / total path bytes | 4096 / 256 KiB, checked before response headers |
 | Upload expiry | 24 h after last confirmed activity |
 | Staging reserve | keep 64 MiB free; reject chunks when remaining free space would fall below it |
 
@@ -359,9 +358,7 @@ The browser builds its virtual root from `GET /api/volumes`. The `save` volume s
 
 - HTTP/1.1 with a bounded parser. Requests with a body must provide
   `Content-Length`; chunked request bodies are rejected in V1. JSON responses
-  are small and buffered. Single-file downloads send `Content-Length`; multi-file
-  ZIP downloads use `Connection: close` and end the response by closing the
-  connection, avoiding a temporary archive and response-size precomputation.
+  are small and buffered. File and folder ZIP downloads send `Content-Length`.
 - Errors use HTTP status codes plus a stable JSON shape:
   `{"error":{"code":"...","message":"..."}}`.
 - Static assets are served from embedded byte arrays with explicit content
@@ -382,8 +379,7 @@ The browser builds its virtual root from `GET /api/volumes`. The `save` volume s
 | `GET /api/upload-sessions/{id}` | Confirmed offset, expiry, resume challenge. |
 | `POST /api/upload-sessions/{id}/complete` | Verify final size and finalize replacement. |
 | `DELETE /api/upload-sessions/{id}` | Cancel and release staged data. |
-| `POST /api/downloads` | Create a download job for one file or a multi-file ZIP; returns URL and job ID. |
-| `GET /api/downloads/{id}/content` | Stream raw file or ZIP64 archive. |
+| `GET /api/archive?volume=&path=&check=` | Stream a folder as a ZIP, or only check that it can be. |
 | `POST /api/folders` | Create one folder in a writable SD location. |
 
 Exact URL query encoding and error codes are frozen when the API layer is
@@ -452,24 +448,23 @@ For writable saves, swap the completed temporary file into place inside the moun
   bound to one volume ID; if that volume disappears, the job fails and never
   redirects writes to another volume.
 
-### Multi-file ZIP downloads
+### Folder ZIP downloads
 
-- Use a pinned miniz release with the callback writer, `MZ_ZIP_FLAG_WRITE_ZIP64`
-  and no header size patching. The feasibility sample used 3.0.2; vendor a
-  maintained release only after reviewing its license and security history.
-  The output sink rejects any write whose offset is not exactly the number of
-  bytes already emitted.
-- Start store-only (no compression): it minimizes CPU, memory and format risk
-  while still preserving paths and distinct files with the same name. Deflate
-  can be considered later.
-- Preflight scans all selected entries, rejects missing entries, excessive
-  entry/path counts and unsupported sizes before sending response headers, and
-  records expected sizes. Entry paths preserve their folder structure; files
-  with the same name from different folders keep distinct paths. Each entry is
-  read in 64 KiB blocks; a read failure, size change or CRC error aborts the
-  archive and closes the connection.
-- No temporary archive is created. The client sees a truncated download if an
-  error occurs after headers, so errors are also recorded in the download job.
+- Store files without compression. CPU and memory use stay low, and the exact
+  response size is known from the listing.
+- Write the ZIP in `src/archive.c`. Each CRC goes in a data descriptor after its
+  file, so files are read once and the output never seeks. A hand-written writer
+  replaces the planned miniz dependency because store-only output needs few
+  record types.
+- List the whole folder before sending headers. An unreadable directory, a name
+  the server cannot address or a folder over the limits refuses the download.
+  Entries that single-file download refuses are left out.
+- Read at most one 64 KiB block and open at most one file per event-loop turn.
+  A read failure or a file that became shorter closes the connection before
+  `Content-Length` is reached, so the client sees a failed download.
+- A save folder is mounted once per directory listing and once per file. Other
+  save requests are refused during the download.
+- One ZIP of several selected entries is not implemented.
 
 ## 6. Frontend
 
