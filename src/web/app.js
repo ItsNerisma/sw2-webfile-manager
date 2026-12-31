@@ -1,6 +1,8 @@
 (function () {
     "use strict";
 
+    document.documentElement.classList.toggle("console", /Nintendo/.test(navigator.userAgent));
+
     const state = {
         route: "home",
         volumeId: "sd",
@@ -35,9 +37,12 @@
         details: document.getElementById("details"),
         edit: document.getElementById("edit"),
         name: document.getElementById("name"),
+        path: document.getElementById("path"),
         segments: document.getElementById("segments"),
+        theme: document.getElementById("theme"),
         truncated: document.getElementById("truncated"),
         up: document.getElementById("up"),
+        search: document.getElementById("search"),
         refresh: document.getElementById("refresh"),
         newFolder: document.getElementById("new-folder"),
         uploadInput: document.getElementById("upload-input"),
@@ -384,18 +389,54 @@
         els.segments.replaceChildren();
         let path = "/";
         const parts = state.path.split("/").filter(Boolean);
+        if (parts.length > 1) els.segments.append(icon("next"), element("a", "folded short", "…"));
         for (const [index, part] of parts.entries()) {
             path = joinPath(path, part);
             const profile = save && index === 1;
-            const crumb = element("a", "", profile ? part.slice(0, 6) + "…" + part.slice(-6) : part);
+            const crumb = element("a", profile || part.length <= 8 ? "short" : "", profile ? part.slice(0, 6) + "…" + part.slice(-6) : part);
             if (profile) crumb.setAttribute("aria-label", part);
             crumb.href = routeHash(volumeId, path);
             crumb.title = volumeId + ":" + path;
             els.segments.append(icon("next"), crumb);
         }
-        const current = els.segments.lastElementChild || els.rootLink;
+        const current = parts.length ? els.segments.lastElementChild : els.rootLink;
         current.setAttribute("aria-current", "page");
-        els.segments.scrollLeft = els.segments.scrollWidth;
+        fitPath();
+    }
+
+    /* When the path is too long for the line, drops the volume labels,
+       then folds the first folders into one "…" link. */
+    function fitPath() {
+        const overflows = () => els.segments.scrollWidth > els.segments.clientWidth;
+        const folded = els.segments.querySelector(".folded");
+        els.path.classList.remove("tight");
+        if (folded) foldPath(folded, () => false);
+        els.path.classList.toggle("tight", overflows());
+        if (folded) foldPath(folded, overflows);
+    }
+
+    function foldPath(folded, overflows) {
+        const show = (crumb, shown) => {
+            crumb.hidden = !shown;
+            crumb.previousElementSibling.toggleAttribute("hidden", !shown);
+        };
+        const crumbs = [...els.segments.querySelectorAll("a:not(.folded)")];
+        for (const crumb of crumbs) show(crumb, true);
+        show(folded, false);
+        for (const crumb of crumbs.slice(0, -1)) {
+            if (!overflows()) break;
+            show(crumb, false);
+            show(folded, true);
+            folded.href = crumb.href;
+            folded.title = crumb.title;
+            folded.setAttribute("aria-label", crumb.title);
+        }
+    }
+
+    function showTheme() {
+        const dark = document.documentElement.classList.contains("dark");
+        els.theme.setAttribute("aria-pressed", String(dark));
+        els.theme.title = dark ? "Switch to light mode" : "Switch to dark mode";
     }
 
     function volumeStateText(volume) {
@@ -608,13 +649,35 @@
         els.details.showModal();
     }
 
+    function searchKey(text) {
+        return text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+    }
+
+    // Entries that match the search. Every word must appear, in any order.
+    function visibleEntries() {
+        const words = searchKey(els.search.value).split(/\s+/).filter(Boolean);
+        if (!words.length) return state.entries;
+        return state.entries.filter(entry => {
+            const key = searchKey(entry.name + " " + (entry.title || ""));
+            return words.every(word => key.includes(word));
+        });
+    }
+
+    function applySearch() {
+        if (state.listStatus !== "ready") return;
+        // Never leave a hidden entry selected: it could be deleted unseen.
+        const shown = new Set(visibleEntries().map(entry => entry.name));
+        state.selected = new Set([...state.selected].filter(name => shown.has(name)));
+        renderList();
+    }
+
     function selectedEntries() {
         return state.entries.filter(entry => entryCanWrite(entry) && state.selected.has(entry.name));
     }
 
     function updateSelection() {
         const count = state.selected.size;
-        const available = state.entries.filter(entry => entryCanWrite(entry)).length;
+        const available = visibleEntries().filter(entry => entryCanWrite(entry)).length;
         els.selectAll.disabled = !available;
         els.selectAll.checked = count > 0 && count === available;
         els.selectAll.indeterminate = count > 0 && count < available;
@@ -633,7 +696,7 @@
     }
 
     function selectAll() {
-        selectItems(new Set(state.entries.filter(entry => entryCanWrite(entry)).map(entry => entry.name)));
+        selectItems(new Set(visibleEntries().filter(entry => entryCanWrite(entry)).map(entry => entry.name)));
     }
 
     function selectionBox(entry) {
@@ -727,17 +790,18 @@
     }
 
     function renderList() {
-        const entries = [...state.entries].sort(compareEntries);
+        const entries = [...visibleEntries()].sort(compareEntries);
         const folders = entries.filter(entry => entry.type === "dir").length;
         const files = entries.length - folders;
-        els.count.textContent = `${folders} folder${folders === 1 ? "" : "s"} · ${files} file${files === 1 ? "" : "s"}`;
+        els.count.textContent = `${folders} folder${folders === 1 ? "" : "s"} · ${files} file${files === 1 ? "" : "s"}` +
+            (entries.length < state.entries.length ? ` · ${entries.length} of ${state.entries.length} shown` : "");
         els.truncated.hidden = !state.truncated;
         lastChecked = null;
         els.list.replaceChildren(...entries.map(entryRow));
         updateSelection();
         if (!entries.length) {
             const row = element("tr");
-            const message = isSaveVolume(state.volumeId)
+            const message = state.entries.length ? "Nothing here matches your search." : isSaveVolume(state.volumeId)
                 ? (state.path === "/" ? "No game saves found." : "This folder is empty.")
                 : "This folder is empty.";
             const cell = element("td", "empty", message);
@@ -1286,7 +1350,7 @@
         if (failed.size) {
             if (state.route === "volume" && state.volumeId === volumeId &&
                 state.listStatus === "ready" && state.path === source) {
-                const remaining = state.entries.filter(entry => entryCanWrite(entry) && failed.has(entry.name));
+                const remaining = visibleEntries().filter(entry => entryCanWrite(entry) && failed.has(entry.name));
                 selectItems(new Set(remaining.map(entry => entry.name)));
             }
             title.textContent = `${summary} · ${failed.size} failed`;
@@ -1329,6 +1393,11 @@
         if (state.route !== "volume") return;
         if (state.path === "/") window.location.hash = "";
         else navigate(state.volumeId, parentPath(state.path));
+    });
+    els.search.addEventListener("input", applySearch);
+    els.search.addEventListener("keydown", event => {
+        // Leaving the field closes the on-screen keyboard.
+        if (event.key === "Enter" && !event.isComposing) els.search.blur();
     });
     els.refresh.addEventListener("click", function () {
         setStatus("");
@@ -1374,15 +1443,24 @@
         const files = Array.from(transfer.files);
         handleUploads(() => entries.length ? readDropped(entries) : pickedFiles(files));
     });
-    els.segments.addEventListener("scroll", () => {
-        els.segments.classList.toggle("scrolled", els.segments.scrollLeft > 0);
-    });
     if (typeof ResizeObserver === "function") {
-        new ResizeObserver(() => {
-            els.segments.scrollLeft = els.segments.scrollWidth;
-        }).observe(els.segments);
+        const observer = new ResizeObserver(fitPath);
+        observer.observe(els.segments.closest(".path-row"));
+        observer.observe(els.readOnly);
     }
+    els.theme.addEventListener("click", () => {
+        const dark = document.documentElement.classList.toggle("dark");
+        try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch { /* lasts until the page closes */ }
+        showTheme();
+    });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", event => {
+        try { if (localStorage.getItem("theme")) return; } catch { /* follow the system */ }
+        document.documentElement.classList.toggle("dark", event.matches);
+        showTheme();
+    });
+    showTheme();
     window.addEventListener("hashchange", () => {
+        els.search.value = "";
         setStatus("");
         refresh();
     });

@@ -24,6 +24,8 @@ Under `save:/`, choose a game by application ID, then a container. A game's Acco
 - SD file upload in 64 KiB chunks with 64 MiB kept free, staged before replacement
   and an interrupted upload leaves the previous file intact
 - save file upload in 64 KiB chunks directly into a temporary entry inside the save, then swap and commit; an interrupted upload leaves the previous file intact and removes its temporary entry
+- Light and dark themes. The device setting applies until the header button is used, then the choice is kept in the browser's `localStorage`.
+- Search the open folder by name. Every word must match, in any order, ignoring case and accents. Subfolders are not searched, and in a folder with more than 512 entries only the listed ones are. Entries hidden by the search are deselected.
 - new folder, rename, move and delete. Select multiple writable files or folders with the checkboxes, or hold Shift to select a range. Deleting a folder removes its contents after confirmation.
 - Click a UTF-8 text file to preview up to 256 KiB, including `.ini` files, unfamiliar extensions and files without an extension. Known binaries such as `.bin` and `.nro` open their details instead. Download always returns the full file.
 - `/api/health` for startup diagnostics when stdout is not visible
