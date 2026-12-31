@@ -92,7 +92,7 @@ Add `volume` to any request that takes a `path`. Without it, the request uses th
 | `save` | Game saves | Read and write inside a profile |
 | `internal`, `system`, `content-sys`, `content-user` | Internal storage | Read-only |
 
-Save paths start with the game's application ID, then the profile ID. List `/` first, then use the names you get back:
+Save paths start with the game's application ID, then the profile ID. List `/` first, then use the names you get back. Each game has a `title` field with its name, left out when it is unknown. Listings inside a game have the same field next to `path`. Paths always use the ID:
 
 ```sh
 curl 'http://192.168.1.20:7777/api/list?volume=save&path=/'

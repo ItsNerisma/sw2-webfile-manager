@@ -11,6 +11,7 @@
 #include "platform.h"
 #include "policy.h"
 #include "saves.h"
+#include "titles.h"
 
 #define SERVER_VERSION "0.3.0"
 
@@ -845,6 +846,18 @@ static bool appendTimestamp(HttpBuffer* body, const char* field, int64_t seconds
     return httpBufAppendFormat(body, ",\"%s\":%lld", field, (long long)seconds);
 }
 
+// Appends the "title" field for the application ID at the start of text.
+// Unknown games have no such field.
+static bool appendGameTitle(HttpBuffer* body, const char* text) {
+    char digits[17] = {0};
+    memcpy(digits, text, strnlen(text, 16));
+    char* end = NULL;
+    const uint64_t applicationId = strtoull(digits, &end, 16);
+    const char* title = end == digits + 16 ? titleName(applicationId) : NULL;
+    return title == NULL || (httpBufAppendString(body, ",\"title\":") &&
+                             httpBufAppendJsonString(body, title));
+}
+
 static void sendSaveError(Connection* connection, PlatStatus status) {
     if (status == PLAT_NOT_FOUND) {
         sendError(connection, 404, "not_found", "Save or entry not found.");
@@ -943,6 +956,7 @@ static void handleList(Connection* connection, Volume vol) {
     bool ok =
         httpBufAppendFormat(&body, "{\"volumeId\":\"%s\",\"path\":", volumeIdString(vol)) &&
         httpBufAppendJsonString(&body, path) &&
+        (!save || path[1] == '\0' || appendGameTitle(&body, path + 1)) &&
         httpBufAppendFormat(&body, ",\"canCreate\":%s,\"canWrite\":%s,",
                             jsonBool(canCreate), jsonBool(canWrite)) &&
         httpBufAppendString(&body, "\"entries\":[");
@@ -971,6 +985,7 @@ static void handleList(Connection* connection, Volume vol) {
                                                       : (PlatFileTimes){-1, -1, -1};
             ok = httpBufAppendString(&body, "{\"name\":") &&
                  httpBufAppendJsonString(&body, entry->name) &&
+                 (!save || path[1] != '\0' || appendGameTitle(&body, entry->name)) &&
                  httpBufAppendFormat(
                      &body,
                      ",\"type\":\"%s\",\"size\":%lld,\"canWrite\":%s,"
@@ -987,6 +1002,9 @@ static void handleList(Connection* connection, Volume vol) {
         }
     }
     free(items);
+    if (save) {
+        titlesRelease();
+    }
     if (ok) {
         ok = httpBufAppendFormat(&body, "],\"truncated\":%s}",
                                  jsonBool(collector.truncated || scanTruncated));

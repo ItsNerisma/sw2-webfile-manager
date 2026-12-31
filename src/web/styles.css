@@ -251,7 +251,11 @@ footer { gap: 12px; margin: 16px 2px 28px; color: var(--muted); font-size: .8rem
     overflow-wrap: anywhere;
     font: 500 .9rem/1.45 ui-monospace, monospace;
 }
+.save-index .game { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; min-width: 0; }
+.game-title { overflow-wrap: anywhere; }
+.save-index .game .filename { color: var(--muted); font-size: .8rem; }
 .save-volume #segments a { font: 550 1rem/34px ui-monospace, monospace; }
+.save-volume #segments .game { max-width: 8em; font-family: inherit; }
 
 /* Virtual root: storage locations shown as a regular listing. */
 #home { padding-block: 32px 0; }
@@ -431,6 +435,7 @@ dialog .controls { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px;
     .save-index .entry-name > .icon { left: 13px; }
     .save-index .entry-name::after { left: 0; }
     .save-index .filename { font-size: .82rem; }
+    .save-index .game .filename { font-size: .74rem; }
     .save-volume #segments a { font-size: .88rem; }
     .save-index #segments a { font-size: .8rem; }
     .size, .modified { width: auto; font-size: .74rem; color: var(--muted); }

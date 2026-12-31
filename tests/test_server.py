@@ -666,6 +666,43 @@ def run(root, port, pid):
     check(status == 200 and len(data) == len(payload), "download after upload")
 
 
+def run_save_titles(binary, root):
+    listed, installed, unknown = "0100000000010000", SAVE_APP, "01000000000fffff"
+    save_root = Path(tempfile.mkdtemp(prefix="webfile-titles-"))
+    (save_root / "abcdef0000000001").mkdir()
+
+    def titles(console_title):
+        env = {"WEBFILE_SAVE_FIXTURE": "titles", "WEBFILE_SAVE_ROOT": str(save_root),
+               "WEBFILE_CONSOLE_TITLE": console_title}
+        server = Server(binary, root, free_port(), env)
+        try:
+            def listing(path):
+                status, data, _ = json_request(
+                    server.port, "GET", f"/api/list?volume=save&path={quote(path)}")
+                check(status == 200, f"save titles {path}: {status} {data}")
+                return data
+            index = listing("/")
+            check("title" not in index, "save root has no title")
+            names = {e["name"]: e.get("title") for e in index["entries"]}
+            check(set(names) == {listed, installed, unknown}, f"save titles keep IDs: {names}")
+            for path in (f"/{installed}", f"/{installed}/{SAVE_UID_ONE}"):
+                inside = listing(path)
+                check(inside.get("title") == names[installed], f"title inside a game: {inside}")
+                check(all("title" not in e for e in inside["entries"]), "only games have titles")
+            return names
+        finally:
+            server.stop()
+
+    try:
+        names = titles(f'{installed}=Pok\u00e9mon "Test"')
+        check(names == {listed: "Super Mario Odyssey", installed: 'Pok\u00e9mon "Test"', unknown: None},
+              f"console and built-in titles: {names}")
+        names = titles(f"{listed}=Console name")
+        check(names[listed] == "Console name", f"console title comes first: {names}")
+    finally:
+        shutil.rmtree(save_root, ignore_errors=True)
+
+
 def run_save_volume(binary, root):
     save_root = Path(tempfile.mkdtemp(prefix="webfile-save-"))
     try:
@@ -1189,6 +1226,7 @@ def main():
             run(root, port, server.process.pid)
         finally:
             server.stop()
+        run_save_titles(binary, root)
         run_save_volume(binary, root)
         run_other_saves(binary, root)
         run_internal_volume(binary, root)

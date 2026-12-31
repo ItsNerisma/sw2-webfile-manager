@@ -9,6 +9,7 @@
 #include <switch/services/bsd.h>
 #include <switch/services/nifm.h>
 
+#include "inflate.h"
 #include "sw2log.h"
 
 #ifndef MSG_DONTWAIT
@@ -215,6 +216,116 @@ PlatStatus platSaveReaderRead(PlatSaveReader* reader,
 void platSaveReaderClose(PlatSaveReader* reader) {
     fsSaveDataInfoReaderClose(&reader->reader);
     free(reader);
+}
+
+static bool g_titlesTried;
+static NsApplicationControlData* g_controlData;
+
+static bool openTitles(void) {
+    if (g_titlesTried) {
+        return g_controlData != NULL;
+    }
+    g_titlesTried = true;
+    const Result rc = nsInitialize();
+    if (R_FAILED(rc)) {
+        logLine("webfile: ns unavailable rc=0x%08x", (unsigned)rc);
+        return false;
+    }
+    g_controlData = malloc(sizeof(*g_controlData));
+    if (g_controlData == NULL) {
+        nsExit();
+    }
+    return g_controlData != NULL;
+}
+
+void platTitlesClose(void) {
+    if (g_controlData != NULL) {
+        free(g_controlData);
+        g_controlData = NULL;
+        nsExit();
+    }
+    g_titlesTried = false;
+}
+
+// Newer games store their names as one DEFLATE stream, which libounce does not
+// decode. Its first 16 languages use the older, uncompressed layout.
+static bool expandTitles(NacpStruct* nacp) {
+    if (nacp->titles_data_format == 0) {
+        return true;
+    }
+    const size_t packed = nacp->lang_data.compressed_data.buffer_size;
+    if (nacp->titles_data_format != 1 ||
+        packed > sizeof(nacp->lang_data.compressed_data.buffer)) {
+        return false;
+    }
+    uint8_t* names = calloc(1, sizeof(nacp->lang_data));
+    if (names == NULL) {
+        return false;
+    }
+    size_t length = 0;
+    const bool ok = inflateRaw(nacp->lang_data.compressed_data.buffer, packed,
+                               names, sizeof(nacp->lang_data), &length);
+    if (ok) {
+        memcpy(&nacp->lang_data, names, sizeof(nacp->lang_data));
+        nacp->titles_data_format = 0;
+    }
+    free(names);
+    return ok;
+}
+
+// Copies the name out of g_controlData, in the console's language if possible.
+static bool readTitle(u64 received, char* out, size_t capacity) {
+    NacpStruct* nacp = &g_controlData->nacp;
+    NacpLanguageEntry* entry = NULL;
+    if (received < sizeof(*nacp) || !expandTitles(nacp) ||
+        R_FAILED(nacpGetLanguageEntry(nacp, &entry)) || entry == NULL) {
+        return false;
+    }
+    const size_t length = strnlen(entry->name, sizeof(entry->name));
+    if (length == 0 || length >= capacity) {
+        return false;
+    }
+    memcpy(out, entry->name, length);
+    out[length] = '\0';
+    return true;
+}
+
+PlatStatus platTitleName(uint64_t applicationId, char* out, size_t capacity) {
+    if (out == NULL || capacity == 0) {
+        return PLAT_INVALID;
+    }
+    if (!openTitles()) {
+        return PLAT_UNAVAILABLE;
+    }
+    const NsApplicationControlSource source = NsApplicationControlSource_Storage;
+    u64 received = 0;
+    const Result base = nsGetApplicationControlData(
+        source, applicationId, g_controlData, sizeof(*g_controlData), &received);
+    if (R_SUCCEEDED(base) && readTitle(received, out, capacity)) {
+        return PLAT_OK;
+    }
+    // A Switch 2 Edition keeps a second set of metadata, at index 1.
+    Result indexed[2];
+    for (u8 index = 0; index < 2; index++) {
+        u32 unused = 0;
+        received = 0;
+        indexed[index] = nsGetApplicationControlData2(
+            source, applicationId, g_controlData, sizeof(*g_controlData), 0,
+            index, &received, &unused);
+        if (R_SUCCEEDED(indexed[index]) && readTitle(received, out, capacity)) {
+            return PLAT_OK;
+        }
+    }
+    // Expected for the save of a deleted game. Every listing asks again, so
+    // the log is bounded.
+    static unsigned logged;
+    if (logged < 32) {
+        logged++;
+        logLine("webfile: no console title for %016llx rc=0x%08x/0x%08x/0x%08x",
+                (unsigned long long)applicationId, (unsigned)base,
+                (unsigned)indexed[0], (unsigned)indexed[1]);
+    }
+    return PLAT_NOT_FOUND;
 }
 
 // libounce sends FS_MAX_PATH bytes over IPC, even for a short path like "/".

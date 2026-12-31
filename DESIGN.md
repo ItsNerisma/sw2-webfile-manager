@@ -269,8 +269,9 @@ download.
 The browser builds its virtual root from `GET /api/volumes`. The `save` volume supports listing, preview, single-file download and edits to entries inside a save (upload, folder creation, rename, move within the same save, delete). The diagnostic and explorer share the filtered metadata reader for primary Account saves in User space. Host tests cover the write path, and save edits were confirmed on console. G5 still requires a failed-commit check with disposable data.
 
 - The root lists `Account` saves grouped as `/title-id/profile-id/`. The title
-  ID and profile UID identify the game and user; friendly names are added only
-  from a verified metadata source later.
+  ID and profile UID identify the game and user. Game names come from the
+  console's application metadata, then from a built-in list. They are for
+  display only: paths and lookups always use the IDs.
 - Only `FsSaveDataType_Account` saves with a nonzero `application_id` and
   nonzero `AccountUid` are considered. Allowed spaces are
   `FsSaveDataSpaceId_User` and, after qualification, `SdUser`.
