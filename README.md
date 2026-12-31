@@ -52,6 +52,14 @@ Close the page to return to the HOME Menu.
 
 ## Everyday use
 
+### Find a file or folder
+
+Type in **Search this folder**, next to the refresh button, to show only the matching files and folders. It searches the open folder, not its subfolders. On the console, selecting the field opens the on-screen keyboard.
+
+### Use the dark mode
+
+The page follows the light or dark setting of your device. The button at the top right switches between the two, and the browser remembers your choice.
+
 ### Send files
 
 Open the destination folder, then drop files or whole folders onto the page. You can also choose files with **Upload**. The page asks before replacing a file, and if the transfer is cut, the previous file stays in place.
