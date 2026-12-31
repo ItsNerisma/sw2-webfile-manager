@@ -10,6 +10,7 @@
         canCreate: false,
         uploading: false,
         listStatus: "loading",
+        gameTitle: "",
         sort: "name",
         descending: false,
         truncated: false,
@@ -387,7 +388,9 @@
         for (const [index, part] of parts.entries()) {
             path = joinPath(path, part);
             const profile = save && index === 1;
-            const crumb = element("a", "", profile ? part.slice(0, 6) + "…" + part.slice(-6) : part);
+            const game = save && index === 0 && state.gameTitle;
+            const crumb = element("a", game ? "game" : "",
+                game || (profile ? part.slice(0, 6) + "…" + part.slice(-6) : part));
             if (profile) crumb.setAttribute("aria-label", part);
             crumb.href = routeHash(volumeId, path);
             crumb.title = volumeId + ":" + path;
@@ -578,6 +581,7 @@
             return detail;
         }
         const path = state.volumeId + ":" + joinPath(state.path, entry.name);
+        if (entry.title) property("Game", entry.title);
         property("Path", path).append(copyButton(entry.name, path));
         property("Type", entry.type === "dir" ? "Folder" : "File");
         if (entry.type === "file") property("Size", entry.size.toLocaleString("en") + " bytes");
@@ -671,13 +675,20 @@
         const row = element("tr");
         const main = element("td", "entry");
         const name = element("button", "entry-name");
-        name.title = entry.name;
+        name.title = entry.title ? `${entry.title} (${entry.name})` : entry.name;
         const filename = element("span", "filename", entry.name);
         if (isSaveIndex() && state.path !== "/") {
             // On narrow screens, wrap between the two 64-bit words of the profile ID.
             filename.replaceChildren(entry.name.slice(0, 16), element("wbr"), entry.name.slice(16));
         }
-        name.append(icon(entryKind(entry)), filename);
+        name.append(icon(entryKind(entry)));
+        if (entry.title) {
+            const game = element("span", "game");
+            game.append(element("span", "game-title", entry.title), filename);
+            name.append(game);
+        } else {
+            name.append(filename);
+        }
         name.onclick = () => {
             if (entry.type === "dir") navigate(state.volumeId, joinPath(state.path, entry.name));
             else if (entry.canView) openText(entry);
@@ -718,7 +729,11 @@
         if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
         const field = state.sort;
         const direction = state.descending ? -1 : 1;
-        if (field === "name") return direction * names.compare(a.name, b.name);
+        if (field === "name") {
+            // Games without a known name stay last in either direction.
+            if (!a.title !== !b.title) return a.title ? -1 : 1;
+            return direction * names.compare(a.title || a.name, b.title || b.name);
+        }
         // Missing dates stay last in either direction.
         if (a[field] == null || b[field] == null) {
             return Number(a[field] == null) - Number(b[field] == null);
@@ -998,6 +1013,8 @@
             state.entries = Array.isArray(listing.entries) ? listing.entries : [];
             state.truncated = Boolean(listing.truncated);
             state.canCreate = Boolean(listing.canCreate);
+            state.gameTitle = listing.title || "";
+            if (state.gameTitle) renderPath();
             updateWriteControls();
             renderHeader();
             renderList();
@@ -1045,6 +1062,9 @@
         els.picker.close();
         if (els.viewer.open) els.viewer.close();
 
+        // Keep the name while browsing inside one game's saves.
+        const game = item => item.volumeId + (item.path || "/").split("/")[1];
+        if (game(state) !== game(route)) state.gameTitle = "";
         state.route = route.kind;
         state.volumeId = route.volumeId;
         state.path = route.path || "/";

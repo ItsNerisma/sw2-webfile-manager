@@ -18,7 +18,8 @@ CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -Wall -Wextra -Werror \
           -ffunction-sections -fdata-sections -D__SWITCH__ -D__SWITCH2__ \
           -I$(SDK)/include -Isrc $(SW2LOG_CFLAGS)
 
-NX_SOURCES := src/server.c src/archive.c src/http.c src/policy.c src/saves.c src/platform_nx.c
+NX_SOURCES := src/server.c src/archive.c src/http.c src/policy.c src/saves.c \
+              src/titles.c src/inflate.c src/platform_nx.c
 KAIHEN_REPO := https://github.com/ouncebrew/kaihen.git
 KAIHEN_DIR := build/deps/kaihen-main
 KAIHEN_REV := build/deps/kaihen.rev
@@ -36,10 +37,11 @@ HOST_CC ?= cc
 HOST_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
                -D_FILE_OFFSET_BITS=64 -Isrc $(SW2LOG_CFLAGS)
 HOST_CORE_SOURCES := src/server.c src/archive.c src/http.c src/policy.c \
-                     src/platform_host.c src/saves.c
+                     src/platform_host.c src/saves.c src/titles.c
 HOST_SERVER := build/host/host_server
 HOST_TEST_POLICY := build/host/test_policy
 HOST_TEST_HTTP := build/host/test_http
+HOST_TEST_INFLATE := build/host/test_inflate
 HOST_TEST_RECOVERY := build/host/test_recovery
 HOST_TEST_HOOK_CODE := build/host/test_webapplet_hook
 HOST_HEADERS := $(wildcard src/*.h)
@@ -139,6 +141,10 @@ $(HOST_TEST_HTTP): tests/test_http.c src/http.c src/policy.c src/http.h src/poli
 	mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_http.c src/http.c src/policy.c -o $@
 
+$(HOST_TEST_INFLATE): tests/test_inflate.c src/inflate.c src/inflate.h
+	mkdir -p build/host
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_inflate.c src/inflate.c -o $@
+
 build/host/recovery_server.o: src/server.c $(HOST_HEADERS) Makefile
 	mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) -DplatNowMs=testNowMs -DplatPoll=testPoll \
@@ -161,10 +167,11 @@ $(HOST_SERVER): tests/host_main.c $(HOST_CORE_SOURCES) $(HOST_HEADERS) $(WEB_ASM
 	$(HOST_CC) $(HOST_CFLAGS) tests/host_main.c $(HOST_CORE_SOURCES) \
 	    $(WEB_ASM) $(SW2LOG_HOST_LIB) -o $@
 
-test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_TEST_RECOVERY) \
+test host-test: $(HOST_TEST_POLICY) $(HOST_TEST_HTTP) $(HOST_TEST_INFLATE) $(HOST_TEST_RECOVERY) \
                 $(HOST_TEST_HOOK_CODE) $(HOST_SERVER)
 	./$(HOST_TEST_POLICY)
 	./$(HOST_TEST_HTTP)
+	./$(HOST_TEST_INFLATE)
 	./$(HOST_TEST_RECOVERY)
 	./$(HOST_TEST_HOOK_CODE)
 	python3 tests/test_server.py ./$(HOST_SERVER)

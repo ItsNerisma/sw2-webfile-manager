@@ -196,6 +196,18 @@ static size_t buildScenario(const char* scenario, PlatSaveInfo* all, size_t cap)
                 .index = (uint16_t)i,
             };
         }
+    } else if (strcmp(scenario, "titles") == 0) {
+        static const uint64_t games[] = {0x0100000000010000ULL, app, 0x01000000000fffffULL};
+        for (size_t i = 0; i < 3 && n < cap; i++) {
+            all[n++] = (PlatSaveInfo){
+                .primaryUserAccount = true,
+                .saveType = PLAT_SAVE_ACCOUNT,
+                .applicationId = games[i],
+                .saveDataId = base + i,
+                .uid = {0xfedcba9876543210ULL, 0},
+                .imageBytes = 8192,
+            };
+        }
     } else if (strcmp(scenario, "types") == 0) {
         // One application with an Account save plus one each of the read-only
         // per-application types. Each has its own saveDataId fixture directory.
@@ -247,6 +259,21 @@ PlatStatus platSaveReaderRead(PlatSaveReader* reader,
 
 void platSaveReaderClose(PlatSaveReader* reader) {
     free(reader);
+}
+
+// WEBFILE_CONSOLE_TITLE names one installed game: "<16 hex digits>=<name>".
+PlatStatus platTitleName(uint64_t applicationId, char* out, size_t capacity) {
+    const char* fixture = getenv("WEBFILE_CONSOLE_TITLE");
+    char* name = NULL;
+    if (fixture == NULL || strtoull(fixture, &name, 16) != applicationId ||
+        *name != '=' || strlen(name + 1) >= capacity) {
+        return PLAT_NOT_FOUND;
+    }
+    strcpy(out, name + 1);
+    return PLAT_OK;
+}
+
+void platTitlesClose(void) {
 }
 
 bool platSdOpen(uint32_t* outRaw) {

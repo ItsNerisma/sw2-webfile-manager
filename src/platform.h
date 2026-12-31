@@ -98,6 +98,13 @@ PlatStatus platSaveOpenRead(const PlatSaveInfo* info, const char* path,
 PlatStatus platSaveStat(const PlatSaveInfo* info, const char* path,
                         PlatStat* out);
 
+// Reads a game's name from the console's application metadata, in the console's
+// language when the game has it. The first call opens the service; it stays
+// open until platTitlesClose. After a failed open, calls fail until then.
+#define PLAT_TITLE_NAME_MAX 0x201u
+PlatStatus platTitleName(uint64_t applicationId, char* out, size_t capacity);
+void platTitlesClose(void);
+
 // A read-write save mount belongs to one session. Changes are visible to the
 // save filesystem only after platSaveSessionCommit succeeds; closing without
 // committing does not report success. Commit always releases the session.

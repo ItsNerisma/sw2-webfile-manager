@@ -73,7 +73,7 @@ Deleting a folder also deletes everything in it, after a confirmation.
 ### Edit a game save
 
 1. Close the game, and keep a copy of the files you are about to change.
-2. Open `save:/`, then the game's application ID, then the profile.
+2. Open `save:/`, then the game, then the profile. Each game folder shows its name next to its application ID.
 3. Upload, rename, move or delete files as on the SD card.
 
 Each change is written to the save before the page reports success.
